@@ -6,6 +6,7 @@
 #include "Engine/Game/Build/addresses.h"
 #include "Engine/Game/Build/20260929/initfs.h"
 #include "Engine/Core/Platform/path_text.h"
+#include "Engine/Core/Text/ascii.h"
 
 #include <Windows.h>
 #include <bcrypt.h>
@@ -30,11 +31,6 @@ constexpr auto decrypt_reference = addr::initfs::decrypt_reference_prefix;
 [[noreturn]] void fail(const std::string& message) { throw std::runtime_error("InitFS: " + message); }
 void crypto_check(NTSTATUS status, const char* operation) {
     if (status < 0) fail(std::string(operation) + " failed (status " + std::to_string(status) + ")");
-}
-std::string lower(std::string_view text) {
-    std::string result(text);
-    for (auto& ch : result) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
-    return result;
 }
 Bytes read_file(const fs::path& path, std::size_t maximum) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
@@ -162,7 +158,7 @@ void apply_archive(const fs::path& path, const Secret& key, Entries& effective, 
             (file_system->type != 7 || (!file_system->text.empty() && file_system->text != "/data")))
             fail("Unsupported InitFS filesystem destination for " + name->text);
         Entry entry{name->text, path_utf8(path), Bytes(payload->bytes.begin(), payload->bytes.end())};
-        if (!entries.emplace(lower(name->text), std::move(entry)).second) fail("Duplicate InitFS virtual path");
+        if (!entries.emplace(ascii_lower(name->text), std::move(entry)).second) fail("Duplicate InitFS virtual path");
     }
     if (!inherit) effective.clear();
     for (auto& [name, entry] : entries) effective.insert_or_assign(name, std::move(entry));
@@ -222,6 +218,33 @@ void set_plugin_developer_mode(const fs::path& root, bool on) {
     write_atomic(root, root / L"ReSkate.settings.json", std::span(reinterpret_cast<const unsigned char*>(text.data()), text.size()), true);
 }
 
+PluginLimits plugin_limits(const fs::path& root) {
+    PluginLimits limits;
+    const auto settings = read_preferences(root);
+    if (!settings.contains("plugin_limits") || !settings["plugin_limits"].is_object()) return limits;
+    const auto& kept = settings["plugin_limits"];
+    const auto flag = [&](const char* name, bool& into) {
+        if (kept.contains(name) && kept[name].is_boolean()) into = kept[name].get<bool>();
+    };
+    flag("stop_slow", limits.stop_slow);
+    flag("stop_errors", limits.stop_errors);
+    if (kept.contains("tick_ms") && kept["tick_ms"].is_number()) limits.tick_ms = std::clamp(kept["tick_ms"].get<double>(), 6.0, 50.0);
+    if (kept.contains("memory_mb") && kept["memory_mb"].is_number())
+        limits.memory_mb = static_cast<int>(std::clamp(kept["memory_mb"].get<double>(), 128.0, 1024.0));
+    return limits;
+}
+void set_plugin_limits(const fs::path& root, const PluginLimits& limits) {
+    auto settings = read_preferences(root);
+    Json kept = Json::object();
+    kept["stop_slow"] = limits.stop_slow;
+    kept["tick_ms"] = std::clamp(limits.tick_ms, 6.0, 50.0);
+    kept["stop_errors"] = limits.stop_errors;
+    kept["memory_mb"] = std::clamp(limits.memory_mb, 128, 1024);
+    settings["plugin_limits"] = std::move(kept);
+    const auto text = settings.dump(2);
+    write_atomic(root, root / L"ReSkate.settings.json", std::span(reinterpret_cast<const unsigned char*>(text.data()), text.size()), true);
+}
+
 fs::path utf8_path(std::string_view text) {
     return fs::path(std::u8string(reinterpret_cast<const char8_t*>(text.data()), text.size()));
 }
@@ -229,9 +252,9 @@ std::optional<std::string> loose_relative_path(std::string_view input) {
     if (input.empty() || input.size() > 1024) return {};
     std::string path(input);
     std::replace(path.begin(), path.end(), '\\', '/');
-    auto key = lower(path);
+    auto key = ascii_lower(path);
     for (const auto prefix : {"/data/", "/fs/", "/native_data/"}) {
-        if (key.starts_with(prefix)) { path.erase(0, std::strlen(prefix)); key = lower(path); break; }
+        if (key.starts_with(prefix)) { path.erase(0, std::strlen(prefix)); key = ascii_lower(path); break; }
     }
     if (path.empty() || path.front() == '/' || path.back() == '/') return {};
     for (const auto ch : path) if (static_cast<unsigned char>(ch) < 32 || std::string_view(":<>\"|?*").find(ch) != std::string_view::npos) return {};
@@ -308,7 +331,7 @@ ExportReport export_files(const fs::path& executable, const fs::path& data_root,
         (void)name;
         const auto relative = loose_relative_path(entry.name);
         if (!relative) { ++report.skipped; continue; }
-        if (!destinations.emplace(lower(*relative), entry.name).second) fail("Colliding loose file paths");
+        if (!destinations.emplace(ascii_lower(*relative), entry.name).second) fail("Colliding loose file paths");
         const bool script = relative->starts_with("scripts/");
         script ? ++report.scripts : ++report.configs;
         const auto destination = output / utf8_path(*relative);

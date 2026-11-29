@@ -5,18 +5,31 @@
 #include "Extension/Plugins/plugin_discovery.h"
 #include "Extension/Plugins/plugin_host.h"
 #include "Extension/Plugins/plugin_listing.h"
+#include "Extension/Objects/placement_geometry.h"
 #include "Extension/Plugins/plugin_manifest.h"
+#include "Extension/Plugins/plugin_server_scope.h"
 #include "Extension/Plugins/plugin_session_feed.h"
 #include "Extension/Plugins/plugin_wire.h"
 #include "Extension/Throwdowns/challenge_registry.h"
 #include "Extension/Throwdowns/custom_modes.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
 #include "Engine/Vfs/mod_list.h"
+#include "Engine/Game/Input/pad_output.h"
+#include "Engine/Game/Input/playstation_report.h"
+#include "Engine/Game/Input/gameplay_options.h"
+#ifdef _WIN32 // reads memory as the game does (Engine/Core/Platform/memory.h)
+#include "Engine/Game/Skater/animation_values.h"
+#include "Extension/Plugins/plugin_font.h" // Windows reads a plugin's fonts
+#endif
+#include "Extension/UI/Overlay/glyph_pages.h"
 #include "Extension/Customization/board_material.h"
 #include "Extension/Localization/text_overrides.h"
+#include "miniz.h" // the tests pack the zips they hand the unpacker
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <cmath>
+#include <cstring>
 #include <format>
 #include <fstream>
 #include <iostream>
@@ -33,6 +46,7 @@ namespace board_material = dingosdk::board_material;
 namespace mods = dingosdk::mods;
 namespace owned_body = dingosdk::owned_body;
 namespace body_query = dingosdk::body_query;
+namespace traffic_vehicles = dingosdk::traffic_vehicles;
 namespace {
 void check(bool value, const std::string& message) { if (!value) throw std::runtime_error(message); }
 
@@ -41,6 +55,18 @@ std::filesystem::path scratch;
 
 // The wider set's game, faked: it records what plugins asked of it and answers as told.
 struct FakeGame final : Game {
+    std::map<std::string, ui_values::Values> ui_models;
+    ui_values::Reservations ui_reservations;
+    std::string ui_error;
+    std::string publish_ui_values(std::string_view plugin, const ui_values::Values& values) override {
+        if (!ui_error.empty()) return ui_error;
+        if (const auto error = ui_reservations.reserve(plugin, values); !error.empty()) return error;
+        if (values.empty()) return {};
+        auto& models = ui_models[std::string(plugin)];
+        for (const auto& [name, value] : values) models.insert_or_assign(name, value);
+        return {};
+    }
+
     // Native bodies a plugin owns, as the fake keeps them: one sample per body, advanced by
     // body_producer_step, which also produces a pending command the way the game's synchronizer would.
     struct OwnedBody {
@@ -89,6 +115,20 @@ struct FakeGame final : Game {
         b.sample.inertia = definition.inertia;
         return {};
     }
+    // create with options, as the fake answers it: it records who asked and whether reuse was
+    // asked for, then makes a body and returns the scripted origin and miss. It never chooses
+    // a parked body itself; that rule is the service's, tested in owned_body_source_tests.cpp.
+    std::vector<std::pair<std::uint64_t, bool>> body_reuse_requests;
+    owned_body::CreateReport test_reuse_report{owned_body::Origin::reused, owned_body::ReuseMiss::none};
+    std::string test_reuse_refusal;
+    std::string body_create_reusing(std::uint64_t owner, const owned_body::Definition& definition, owned_body::Handle& handle, bool reuse,
+                                    owned_body::CreateReport& report) override {
+        body_reuse_requests.emplace_back(owner, reuse);
+        if (!test_reuse_refusal.empty()) return test_reuse_refusal;
+        const auto why = body_create(owner, definition, handle);
+        if (why.empty()) report = reuse ? test_reuse_report : owned_body::CreateReport{};
+        return why;
+    }
     OwnedBody* body_of(std::uint64_t owner, const owned_body::Handle& h) {
         const auto at = owned.find(h.generation);
         return at != owned.end() && at->second.owner == owner && at->second.handle == h ? &at->second : nullptr;
@@ -107,8 +147,11 @@ struct FakeGame final : Game {
         ++body_submit_entries; // Count entry even when the backend rejects a zero/invalid packet.
         sequence = 0;
         auto* b = body_of(owner, h);
-        if (!b || b->released || body_command_sequence == std::numeric_limits<std::uint64_t>::max() ||
-            !b->mailbox.submit(command, b->sample.epoch, 0, body_command_sequence + 1)) return "owner, generation or packet";
+        if (!b || b->released || body_command_sequence == std::numeric_limits<std::uint64_t>::max()) return "owner, generation or packet";
+        // A command the inbox refuses is answered in the service's own words (submit in
+        // Extension/World/owned_bodies.cpp), so a host test can show a plugin is handed them as they are.
+        if (!b->mailbox.submit(command, b->sample.epoch, 0, body_command_sequence + 1))
+            return "body command invalid, repeated, stopped, pending or receipt ring full";
         sequence = ++body_command_sequence;
         ++body_submissions;
         return {};
@@ -252,23 +295,46 @@ struct FakeGame final : Game {
         body_releases.push_back(owner);
         for (auto& [id, b] : owned) { (void)id; if (b.owner == owner) { b.released = true; b.mailbox.cancel(); } }
     }
-    void body_producer_step(bool complete = true) {
+    // The clock edge alone: the physics step that publishes every body's next sample.
+    void body_clock_step() {
         for (auto& [id, b] : owned) {
             (void)id;
             if (b.released || b.quarantined) continue;
             ++b.sample.epoch.serial;
             b.sample.epoch.time += b.sample.epoch.seconds;
+        }
+    }
+    // One synchronizer call on a listed wrapper: it takes a body's pending command only when the
+    // clock reads the step after that command's epoch. Returns how many commands it took.
+    unsigned body_synchronizer_call(bool complete = true) {
+        unsigned taken{};
+        for (auto& [id, b] : owned) {
+            (void)id;
+            if (b.released || b.quarantined) continue;
             owned_body::Command out;
             if (b.mailbox.consume(b.sample.epoch, 1, out)) {
+                ++taken;
                 (void)b.mailbox.finish(true, complete, complete);
                 if (!complete) b.quarantined = true;
             }
         }
+        return taken;
+    }
+    // The full-rate order: the edge, then the synchronizer, and the plugin's tick after both.
+    // A test of the half-rate order ticks the host between body_clock_step and body_synchronizer_call.
+    void body_producer_step(bool complete = true) {
+        body_clock_step();
+        (void)body_synchronizer_call(complete);
     }
     struct Effect { std::string owner; EffectRequest request; bool stopped{}; float alpha{1}; };
     std::map<std::uint64_t, Effect> effects;
     std::uint64_t effect_serial{}, effect_epoch{1};
     bool effects_ready{true};
+    std::vector<std::pair<std::string, std::string>> effect_bundles;   // bundle, asset: each one asked for
+    EffectBundleState effect_bundle(std::string_view, std::string_view bundle, std::string_view asset) override {
+        effect_bundles.emplace_back(std::string(bundle), std::string(asset));
+        return effect_bundles.size() == 1 ? EffectBundleState::loading : EffectBundleState::ready;
+    }
     std::uint64_t effect_create(std::string_view plugin, const EffectRequest& request) override {
         if (!effects_ready) return 0;
         const auto id = ++effect_serial;
@@ -294,10 +360,82 @@ struct FakeGame final : Game {
     }
     void effects_clear(std::string_view plugin) override { std::erase_if(effects, [&](const auto& e) { return e.second.owner == plugin; }); }
     std::pair<bool, std::uint64_t> effects_state() override { return {effects_ready, effect_epoch}; }
+    ObjectPhysicsClaims physics_claims;
+    std::map<std::uint64_t, ObjectPhysics> object_physics_now;
+    std::map<std::uint64_t, ObjectMotion> object_motion_now;
+    std::map<std::uint64_t, std::string> physics_owners;
+    std::map<std::string, MarkerEvents> marker_feed;
+    std::optional<SkaterMovement> movement_now;
+    std::optional<ObjectContact> contact_now;
+    std::optional<SkaterMovement> skater_movement() override { return movement_now; }
+    std::optional<ObjectContact> object_contact(std::string_view plugin, const Vec3&, const Vec3&) override {
+        if (contact_now && physics_claims.owns(plugin, contact_now->id)) return contact_now;
+        return std::nullopt;
+    }
+    std::string object_physics(std::string_view plugin, std::uint64_t id, const std::optional<ObjectPhysics>& value) override {
+        if (!value) {
+            if (!physics_claims.owns(plugin, id)) return "not the owner";
+            physics_claims.erase(id); object_physics_now.erase(id); object_motion_now.erase(id); physics_owners.erase(id); return {};
+        }
+        if (id != 42) return "not a live local placement";
+        if (!valid_object_physics(*value)) return "invalid mass";
+        if (auto why = physics_claims.claim(plugin, id); !why.empty()) return why;
+        object_physics_now[id] = *value; physics_owners[id] = plugin;
+        if (!object_motion_now.contains(id)) object_motion_now[id] = {{1, 0, 2}, {}, {0, 0, 0, 1}, value->dynamic};
+        object_motion_now[id].dynamic = value->dynamic;
+        object_motion_now[id].mass = value->mass;
+        object_motion_now[id].surface = value->surface;
+        object_motion_now[id].authored_mass = 1;
+        return {};
+    }
+    std::string object_velocity(std::string_view plugin, std::uint64_t id, const Vec3& value) override {
+        if (!physics_claims.owns(plugin, id)) return "not the owner";
+        object_motion_now[id].velocity = value; return {};
+    }
+    std::string object_pose(std::string_view plugin, std::uint64_t id, const Vec3& at, const std::array<float, 4>& q) override {
+        if (!physics_claims.owns(plugin, id)) return "not the owner";
+        object_motion_now[id].position = at; object_motion_now[id].rotation = q; return {};
+    }
+    std::optional<ObjectMotion> object_motion(std::string_view plugin, std::uint64_t id) override {
+        if (!physics_claims.owns(plugin, id)) return std::nullopt;
+        return object_motion_now.at(id);
+    }
+    std::optional<MarkerEvents> marker_events(std::string_view plugin) override {
+        return std::exchange(marker_feed[std::string(plugin)], {});
+    }
+    std::string tod_now = "afternoon";
+    std::string time_of_day_now() override { return tod_now; }
+    std::string world_controls_text() override { return "fog=1\nfog_distance=0.5\n"; }
+    std::vector<std::pair<std::string, std::string>> atmosphere_set;
+    std::string set_atmosphere(const std::vector<std::pair<std::string, std::string>>& values) override {
+        atmosphere_set.insert(atmosphere_set.end(), values.begin(), values.end());
+        return {};
+    }
+    std::optional<std::uint32_t> surface_set;
+    std::uint32_t surface_fields{};
+    std::string skater_surface_sound(std::string_view, std::optional<std::uint32_t> word, std::uint32_t fields) override {
+        surface_set = word;
+        surface_fields = fields;
+        return {};
+    }
+    // Each trainer preset held (its name, and its values) or let go (nullopt).
+    std::vector<std::optional<std::pair<std::string, std::map<std::string, double, std::less<>>>>> trainer_presets;
+    std::string trainer_preset(std::string_view, std::string_view name, std::optional<std::map<std::string, double, std::less<>>> values) override {
+        if (values) trainer_presets.emplace_back(std::pair(std::string(name), std::move(*values)));
+        else trainer_presets.emplace_back(std::nullopt);
+        return {};
+    }
+    std::vector<std::pair<std::string, bool>> chosen_variants; // each choice, and whether it went in now
+    std::string choose_variant(std::string_view, const std::filesystem::path&, std::string_view variant, bool now) override {
+        chosen_variants.emplace_back(std::string(variant), now);
+        return {};
+    }
     std::optional<std::uint32_t> state;
     std::uint64_t wipe{};
     std::vector<std::string> calls;
     std::vector<ChatLine> lines;
+    std::vector<ChatCommandInfo> chat_command_list; // as the plugins last gave it
+    std::vector<ChatCommandCall> typed_commands;    // waiting for the next tick
     Track now_playing;
     ThrowdownState throwdown;
     std::vector<std::pair<std::string, std::string>> presses;
@@ -310,6 +448,16 @@ struct FakeGame final : Game {
         return {};
     }
     void outfit_clear(std::string_view plugin, std::string_view slot) override { calls.push_back(std::format("outfit clear {} {}", plugin, slot)); }
+    std::string outfit_stand_ins(std::string_view plugin, std::optional<StandIns> wanted) override {
+        if (!wanted) {
+            calls.push_back(std::format("stand-ins {} default", plugin));
+            return {};
+        }
+        calls.push_back(std::format("stand-ins {} {} {} {} {}", plugin, wanted->random ? "random" : "first", wanted->parts,
+                                    wanted->seed, wanted->items.empty() ? std::string("all") : wanted->items.front()));
+        for (const auto& rule : wanted->exclude) calls.push_back(std::format("stand-ins {} exclude {}", plugin, rule));
+        return {};
+    }
     std::string camera_cycle(std::string_view plugin, CycleCamera place) override {
         calls.push_back(std::format("cycle {} {}", plugin, place == CycleCamera::out ? "out" : place == CycleCamera::ready ? "ready" : "active"));
         return {};
@@ -330,6 +478,18 @@ struct FakeGame final : Game {
     }
     std::string board_set(std::string_view plugin, int bone, const BoardBone& value, bool world) override {
         calls.push_back(std::format("board {} {} {:.1f} {}", plugin, bone, value.position[1], world ? "world" : "local"));
+        return {};
+    }
+    std::string board_mount(std::string_view plugin, std::optional<BoardMount> mount) override {
+        calls.push_back(mount ? std::format("board mount {} {:.2f},{:.2f},{:.2f} r{:.2f},{:.2f},{:.2f},{:.2f} {} {:.2f}", plugin, mount->position[0],
+                                            mount->position[1], mount->position[2], mount->rotation[0], mount->rotation[1], mount->rotation[2],
+                                            mount->rotation[3], mount->with_skater ? "skater" : "world", mount->weight)
+                              : std::format("board mount {} none", plugin));
+        if (mount)
+            for (const auto& bone : mount->bones)
+                calls.push_back(std::format("board mount bone {} {}{}", bone.bone,
+                                            bone.position ? std::format("at {:.2f},{:.2f},{:.2f}", (*bone.position)[0], (*bone.position)[1], (*bone.position)[2]) : std::string("held"),
+                                            bone.rotation ? std::format(" r{:.2f},{:.2f},{:.2f},{:.2f}", (*bone.rotation)[0], (*bone.rotation)[1], (*bone.rotation)[2], (*bone.rotation)[3]) : std::string()));
         return {};
     }
     std::string board_hide(std::string_view plugin, int bone, bool everyone) override {
@@ -367,7 +527,8 @@ struct FakeGame final : Game {
         return found;
     }
     bool declared_holds_deck(int part) const { return declared_rules && part == 0; }
-    std::optional<std::vector<BoardParameter>> board_parameters(int part) override {
+    std::optional<std::vector<BoardParameter>> board_parameters(int part, bool preview_scope = false) override {
+        if (preview_scope) calls.push_back("preview parameters");
         if (declared_holds_deck(part)) {
             std::vector<BoardParameter> out;
             for (const auto& p : board_material::detail::listed(declared_board(), board_material::Part::deck)) {
@@ -383,7 +544,8 @@ struct FakeGame final : Game {
                                            {0xb00abec403499469ULL, "integer", {}, 13},
                                            {0xa5f9a6b8098279adULL, "switch", {}, 1}};
     }
-    std::string board_set_parameter(std::string_view plugin, int part, std::uint64_t key, std::array<float, 3> value, bool colour) override {
+    std::string board_set_parameter(std::string_view plugin, int part, std::uint64_t key, std::array<float, 3> value, bool colour, bool preview_scope = false) override {
+        if (preview_scope) calls.push_back("preview set");
         if (declared_holds_deck(part)) {
             auto why = board_material::detail::take(declared_holds, declared_board(), plugin, board_material::Part::deck, key, value, colour);
             if (why.empty()) calls.push_back(std::format("board parameter {} {} {:016x} {} {:.1f}", plugin, part, key, colour ? "colour" : "number", value[0]));
@@ -392,7 +554,8 @@ struct FakeGame final : Game {
         calls.push_back(std::format("board parameter {} {} {:016x} {} {:.1f}", plugin, part, key, colour ? "colour" : "number", value[0]));
         return {};
     }
-    void board_clear_parameter(std::string_view plugin, int part, std::optional<std::uint64_t> key) override {
+    void board_clear_parameter(std::string_view plugin, int part, std::optional<std::uint64_t> key, bool preview_scope = false) override {
+        if (preview_scope) calls.push_back("preview clear");
         calls.push_back(std::format("board parameter clear {} {} {}", plugin, part, key ? std::format("{:016x}", *key) : "all"));
         board_material::detail::release(declared_holds, plugin, part < 0 ? std::nullopt : std::optional(static_cast<board_material::Part>(part)), key);
     }
@@ -400,8 +563,6 @@ struct FakeGame final : Game {
         return static_cast<std::size_t>(std::count_if(declared_holds.begin(), declared_holds.end(), [&](const auto& h) { return h.owner == plugin; }));
     }
     // The general services a game layer in Lua reads and drives (plugin_api_services.cpp).
-    std::optional<SkaterTelemetry> telemetry;
-    std::optional<SkaterTelemetry> skater_telemetry(std::string_view) override { return telemetry; }
     std::uint64_t world_id() override { return 77; }
     std::string world_map() override { return "test_map"; }
     std::string pad_flight(std::string_view plugin, bool on) override {
@@ -409,6 +570,7 @@ struct FakeGame final : Game {
         return {};
     }
     void competition(std::string_view plugin, bool on) override { calls.push_back(std::format("competition {} {}", plugin, on)); }
+    void spectate(std::uint64_t player) override { calls.push_back(std::format("spectate {}", player)); }
     bool stock_physics_ready() override { return true; }
     void prepare_physics() override { calls.push_back("prepare physics"); }
     void trick_feed(std::string_view plugin, bool on) override { calls.push_back(std::format("trick feed {} {}", plugin, on)); }
@@ -480,6 +642,22 @@ struct FakeGame final : Game {
         calls.push_back(std::format("corner {} {}", plugin, hidden ? "on" : "off"));
         return {};
     }
+    // A plugin's score line: refused as told (score_refusal), else one plugin's line at a time on its
+    // 500 ms lease, as Extension/UI/score_line_hud.cpp keeps it (by `clock`, the test's time).
+    std::string score_line(std::string_view plugin, const std::optional<ScoreLine>& line) override {
+        if (!line) calls.push_back(std::format("score_line {} clear", plugin));
+        else {
+            std::string tricks;
+            for (const auto& trick : line->tricks) tricks += (tricks.empty() ? "" : "|") + trick;
+            calls.push_back(std::format("score_line {} tricks={} points={} line={} x{:.2f} timer={:.2f} closed={}", plugin, tricks, line->points,
+                line->line, line->multiplier, line->timer, line->closed ? 1 : 0));
+            if (!score_refusal.empty()) return score_refusal;
+        }
+        return score_lines.ask(plugin, line, clock ? *clock : 0);
+    }
+    dingosdk::score_line::LineOwner score_lines;
+    std::string score_refusal;
+    const double* clock{};
     std::string game_speed(std::string_view plugin, float speed) override {
         calls.push_back(std::format("slow {} {:.2f}", plugin, speed));
         return {};
@@ -493,14 +671,21 @@ struct FakeGame final : Game {
     std::string hide_pad(std::string_view plugin, const PadHidden& h) override {
         calls.push_back(std::format("hide {} {} {} {}", plugin, h.left_trigger, h.right_trigger, h.left_x_grinding) +
                         (h.right_stick || h.left_stick_click || h.right_stick_click
-                             ? std::format(" stick {} {} {}", h.right_stick, h.left_stick_click, h.right_stick_click) : std::string{}));
+                             ? std::format(" stick {} {} {}", h.right_stick, h.left_stick_click, h.right_stick_click) : std::string{}) +
+                        (h.buttons ? std::format(" buttons {:04x}", h.buttons) : std::string{}));
         return {};
     }
     std::string cruise(std::string_view plugin, float speed, bool may_slow) override {
         calls.push_back(std::format("cruise {} {:.1f} {}", plugin, speed, may_slow));
         return {};
     }
-    std::optional<MouseMotion> mouse_motion(std::string_view) override { return MouseMotion{3, -2, 1}; }
+    // (The 1 key, 0x31, is the one held: a string "1" must ask for it, and the number 1 for the left mouse button.)
+    bool key_down(int key) override { return key == 0x31; }
+    bool mouse_held{};
+    std::optional<MouseMotion> mouse_motion(std::string_view, bool hold) override {
+        mouse_held = hold;
+        return MouseMotion{3, -2, 1};
+    }
     static const char* shown_name(Shown shown) { return shown == Shown::others ? "others" : shown == Shown::me ? "me" : "everyone"; }
     std::string skater_carry(std::string_view plugin, std::optional<Carry> c) override {
         calls.push_back(c ? std::format("carry {} {}{} {:.1f} {:.1f} {:.1f} front {:.2f} grip {} w {:.2f} crouch {:.2f} hunch {:.2f} turn {:.2f} step {:.2f}{}{} {}",
@@ -508,15 +693,31 @@ struct FakeGame final : Game {
                                         c->front_from_grip[2], c->worn.has_value(), c->weight, c->crouch, c->hunch, c->turn, c->step,
                                         c->still ? " still" : "", c->push_straightens ? " push" : "", shown_name(c->shown))
                           : std::format("carry {} none", plugin));
+        if (c && (c->support[0] != 0 || c->support[1] != 0 || c->support[2] != 0))
+            calls.push_back(std::format("carry support {} {:.2f} {:.2f} {:.2f}", plugin, c->support[0], c->support[1], c->support[2]));
+        if (c && (c->exact || c->look_at))
+            calls.push_back(std::format("carry held {}{} look {}", plugin, c->exact ? " exact" : "",
+                                        c->look_at ? std::format("{:.1f} {:.1f} {:.1f}", (*c->look_at)[0], (*c->look_at)[1], (*c->look_at)[2]) : "none"));
         return {};
     }
-    std::string skater_pose(std::string_view plugin, const std::vector<JointOffset>& offsets, float weight, Shown shown) override {
+    std::string skater_pose(std::string_view plugin, const std::vector<JointOffset>& offsets, float weight, Shown shown, bool still) override {
+        // A whole pose (every joint from 2 set): its size and one joint of it, not 393 of them.
+        if (offsets.size() > 200 && offsets[5].place && offsets[5].scale_to) {
+            const auto& o = offsets[5]; // joint 7
+            calls.push_back(std::format("pose {} {:.2f} whole {} from {} to {}: {} p{:.2f},{:.2f},{:.2f} r{:.2f},{:.2f},{:.2f},{:.2f} s{:.2f},{:.2f},{:.2f}", plugin,
+                                        weight, offsets.size(), offsets.front().joint, offsets.back().joint, o.joint, (*o.place->position)[0],
+                                        (*o.place->position)[1], (*o.place->position)[2], (*o.place->rotation)[0], (*o.place->rotation)[1],
+                                        (*o.place->rotation)[2], (*o.place->rotation)[3], (*o.scale_to)[0], (*o.scale_to)[1], (*o.scale_to)[2]));
+            return {};
+        }
         std::string text = std::format("pose {} {:.2f}", plugin, weight);
         if (shown != Shown::everyone) text += std::format(" {}", shown_name(shown));
+        if (still) text += " still";
         auto sorted = offsets;
         std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.joint < b.joint; });
         for (const auto& o : sorted) {
-            text += std::format(" {}:{:.2f},{:.2f},{:.2f},{:.2f}x{:.2f}", o.joint, o.rotation[0], o.rotation[1], o.rotation[2], o.rotation[3], o.scale);
+            text += std::format(" {}:{:.2f},{:.2f},{:.2f},{:.2f}x{:.2f}", o.joint, o.rotation[0], o.rotation[1], o.rotation[2], o.rotation[3], o.scale[0]);
+            if (o.scale[1] != o.scale[0] || o.scale[2] != o.scale[0]) text += std::format(",{:.2f},{:.2f}", o.scale[1], o.scale[2]);
             if (o.place) {
                 const auto& pl = *o.place;
                 text += pl.frame == dingosdk::pose_place::Frame::joint ? std::format(" place@{}", pl.joint)
@@ -526,6 +727,7 @@ struct FakeGame final : Game {
                 if (pl.position) text += std::format(" p{:.2f},{:.2f},{:.2f}", (*pl.position)[0], (*pl.position)[1], (*pl.position)[2]);
                 if (pl.rotation) text += std::format(" r{:.2f},{:.2f},{:.2f},{:.2f}", (*pl.rotation)[0], (*pl.rotation)[1], (*pl.rotation)[2], (*pl.rotation)[3]);
             }
+            if (o.scale_to) text += std::format(" s={:.2f},{:.2f},{:.2f}", (*o.scale_to)[0], (*o.scale_to)[1], (*o.scale_to)[2]);
             if (o.keep_children) text += " keep";
         }
         calls.push_back(text);
@@ -540,8 +742,9 @@ struct FakeGame final : Game {
     std::string typed = "";
     std::string typed_text(bool capture) override { return capture ? std::exchange(typed, {}) : std::string{}; }
     std::string room_phase = "idle";
-    std::string room_open(std::string_view plugin) override {
+    std::string room_open(std::string_view plugin, bool quiet) override {
         calls.push_back("room open " + std::string(plugin));
+        if (quiet) calls.push_back("room quiet " + std::string(plugin));
         room_phase = "open";
         return {};
     }
@@ -550,12 +753,26 @@ struct FakeGame final : Game {
         room_phase = "idle";
     }
     RoomState room_state(std::string_view) override { return {room_phase, {}}; }
+    std::string room_show(std::string_view plugin, bool on, bool skater) override {
+        calls.push_back(std::format("room show {} {} {}", plugin, on, skater));
+        return {};
+    }
+    std::array<float, 3> room_place() override { return {1.0f, -69.99f, -5.25f}; }
     std::string set_setting(std::string_view plugin, std::string_view name, std::optional<std::string> value) override {
         calls.push_back(std::format("setting {} {} {}", plugin, name, value ? *value : std::string("none")));
         return {};
     }
+    bool skater_held(std::string_view plugin) override { return plugin == "flipper"; }
+    std::string fly(std::string_view plugin, std::optional<Vec3> v) override {
+        calls.push_back(v ? std::format("fly {} {:.1f} {:.1f} {:.1f}", plugin, (*v)[0], (*v)[1], (*v)[2]) : std::format("fly {} none", plugin));
+        return {};
+    }
     std::string set_velocity(std::string_view plugin, const Vec3& v, bool add) override {
         calls.push_back(std::format("velocity {} {:.1f} {:.1f} {:.1f}{}", plugin, v[0], v[1], v[2], add ? " add" : ""));
+        return {};
+    }
+    std::string flip_speed(std::string_view plugin, float factor) override {
+        calls.push_back(std::format("flip speed {} {:.2f}", plugin, factor));
         return {};
     }
     std::string skater_reach(std::string_view plugin, std::optional<Reach> r) override {
@@ -569,11 +786,50 @@ struct FakeGame final : Game {
         if (left) return std::nullopt;
         return HandPlace{{1, 2, 3}, {0, 0, 0, 1}};
     }
+    std::string screen_shader(std::string_view plugin, std::optional<ScreenShader> s) override {
+        if (!s) {
+            calls.push_back(std::format("shader {} none", plugin));
+            return {};
+        }
+        calls.push_back(std::format("shader {} {} {} {} {:.2f} {:.2f} {:.2f}", plugin, s->file, static_cast<int>(s->kind), s->bytes ? s->bytes->size() : 0,
+                                    s->values[0], s->values[1], s->values[47]));
+        // As the overlay answers one that took too long on the GPU.
+        if (s->file == "shaders/slow.hlsl") return "it took 9.00 ms a frame on the GPU (at most 3.0)";
+        return {};
+    }
+    std::string world_shader(std::string_view plugin, std::optional<WorldShader> s) override {
+        if (!s) {
+            calls.push_back(std::format("world {} none", plugin));
+            return {};
+        }
+        calls.push_back(std::format("world {} {} {} {} {} {:.2f} {:.2f}", plugin, s->file, static_cast<int>(s->kind), s->bytes ? s->bytes->size() : 0,
+                                    s->heights, s->values[0], s->values[47]));
+        return {};
+    }
+    std::string world_shader_data(std::string_view plugin, std::shared_ptr<const std::string> bytes) override {
+        float first = 0;
+        if (bytes && bytes->size() >= 4) std::memcpy(&first, bytes->data(), 4);
+        calls.push_back(bytes ? std::format("world data {} {} {:.2f}", plugin, bytes->size(), first) : std::format("world data {} none", plugin));
+        return {};
+    }
+    void world_shader_anchor(std::string_view plugin, std::optional<Vec3> at) override {
+        calls.push_back(at ? std::format("world anchor {} {:.1f} {:.1f} {:.1f}", plugin, (*at)[0], (*at)[1], (*at)[2]) : std::format("world anchor {} none", plugin));
+    }
+    std::optional<double> world_shader_cost(std::string_view) override { return 4.5; }
+    double world_shader_clock() override { return 123.25; }
     std::string screen_look(std::string_view plugin, std::optional<ScreenLook> l) override {
         calls.push_back(l ? std::format("look {} {:.2f} {:.0f} {:.2f} {}{}{}{}{}{}{}{}{}{}{} {:.1f} [{}|{}|{}|{}|{}]", plugin, l->bend, l->fov, l->age, l->bars, l->hood,
                                         l->grade, l->soft, l->scanlines, l->grain, l->dropouts, l->head_switching, l->tracking, l->smear, l->iris, l->rolling,
                                         l->text[0], l->text[1], l->text[2], l->text[3], l->text[4])
                           : std::format("look {} none", plugin));
+        if (l && l->edge_blur > 0) calls.push_back(std::format("look edge {} {:.2f} {:.2f}", plugin, l->edge_blur, l->edge_start));
+        if (l && l->tone) calls.push_back(std::format("look tone {} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f}", plugin, l->tone_dark[2], l->tone_bright[0],
+                                                      l->tone_bright[1], l->tone_curve, l->tone_noise));
+        if (l && (l->bars_strength != 1 || l->hood_strength != 1 || l->grade_strength != 1 || l->soft_strength != 1 || l->scanlines_strength != 1 ||
+                  l->grain_strength != 1 || l->dropouts_strength != 1 || l->head_switching_strength != 1 || l->smear_strength != 1))
+            calls.push_back(std::format("look strengths {} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f}", plugin, l->bars_strength,
+                                        l->hood_strength, l->grade_strength, l->soft_strength, l->scanlines_strength, l->grain_strength,
+                                        l->dropouts_strength, l->head_switching_strength, l->smear_strength));
         return {};
     }
     // One plugin's viewmodel at a time, as the real one.
@@ -639,6 +895,21 @@ struct FakeGame final : Game {
         calls.push_back(value ? std::format("tune {} {} {:.2f}", plugin, id, *value) : std::format("tune {} {} none", plugin, id));
         return {};
     }
+    // 395 joints: joint j has scale 1, no turn, and stands j / 100 m along x from its parent.
+    bool has_local_pose = true;
+    std::vector<float> skater_local_pose() override {
+        std::vector<float> out;
+        if (!has_local_pose) return out;
+        for (int j = 0; j < 395; ++j) out.insert(out.end(), {1, 1, 1, 0, 0, 0, 1, static_cast<float>(j) / 100, 0, 0});
+        return out;
+    }
+    // The same, as drawn: the game's body physics has lifted every joint 5 cm since.
+    std::vector<float> skater_drawn_pose() override {
+        std::vector<float> out;
+        if (!has_local_pose) return out;
+        for (int j = 0; j < 395; ++j) out.insert(out.end(), {1, 1, 1, 0, 0, 0, 1, static_cast<float>(j) / 100, 0.05f, 0});
+        return out;
+    }
     std::optional<JointPlace> skater_joint(std::uint64_t player, std::uint16_t joint) override {
         if (player == 7 || joint == 300) return std::nullopt;
         return JointPlace{{static_cast<float>(player), static_cast<float>(joint), 0}, {0, 0, 0, 1}, 1};
@@ -652,6 +923,10 @@ struct FakeGame final : Game {
     std::optional<SlamNews> last_slam() override { return SlamNews{7.5f, 12, 100}; }
     std::string wipeout(float force) override {
         calls.push_back(std::format("wipeout {:.1f}", force));
+        return {};
+    }
+    std::string skydive() override {
+        calls.push_back("skydive");
         return {};
     }
     std::string control(std::string_view action) override { calls.push_back("control " + std::string(action)); return {}; }
@@ -688,6 +963,12 @@ struct FakeGame final : Game {
     // reskate.world.probe's ray, as told; the bounded adapter below counts its native casts.
     WorldProbe probe_result;
     unsigned probes{}, world_picks{};
+    std::uint64_t vehicle_pick_owner{};
+    std::uint64_t next_vehicle{};
+    unsigned vehicle_takes{}, vehicle_releases{}, vehicle_release_alls{};
+    std::string vehicle_take_refusal;
+    std::map<std::uint64_t, traffic_vehicles::Sample> vehicles;
+    std::map<std::uint64_t, std::uint64_t> vehicle_owners;
     Vec3 probe_from{}, probe_to{};
     WorldProbe world_probe(const Vec3& from, const Vec3& to) {
         ++probes;
@@ -705,12 +986,65 @@ struct FakeGame final : Game {
     // The counted queries' native cost per ray (batch rays, world.probe), and the native casts
     // they spent. world.pick and world.raycast are not counted.
     unsigned query_cast_cost{1}, probe_cast_cost{1}, native_casts{};
+    // The loaded level's map: none until a test gives it one.
+    std::optional<MapArea> the_map;
+    std::optional<MapArea> map_area() override { return the_map; }
     std::optional<WorldPick> world_pick(const Vec3& from, const Vec3&) override {
         ++world_picks;
         if (from[1] > 50) return std::nullopt; // the sky: nothing met
         WorldPick pick{{1, 0, 2}, true, std::array<float, 16>{0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 3, 1}, "World/Props/TrashCan_01"};
+        pick.vehicle_owner = vehicle_pick_owner;
         return pick;
     }
+    std::string vehicle_take(std::uint64_t owner, std::uint64_t entity, std::uint64_t, std::uint64_t& handle) override {
+        ++vehicle_takes;
+        if (!vehicle_take_refusal.empty()) return vehicle_take_refusal;
+        if (!entity) return "not a vehicle";
+        unsigned active{};
+        for (const auto& [id, sample] : vehicles) if (vehicle_owners[id] == owner &&
+            (sample.state == traffic_vehicles::State::finding || sample.state == traffic_vehicles::State::held)) ++active;
+        if (active >= 4) return "too many vehicles";
+        handle = ++next_vehicle;
+        vehicle_owners[handle] = owner;
+        vehicles[handle] = {traffic_vehicles::State::finding, {{1, 0, 2}, {0, 0, 0, 1}}, {}};
+        return {};
+    }
+    traffic_vehicles::Sample vehicle_read(std::uint64_t owner, std::uint64_t handle) override {
+        if (vehicle_owners[handle] != owner) return {};
+        auto sample = vehicles.at(handle);
+        if (sample.state == traffic_vehicles::State::finding) vehicles[handle].state = traffic_vehicles::State::held;
+        return sample;
+    }
+    std::string vehicle_set_pose(std::uint64_t owner, std::uint64_t handle, const traffic_vehicles::Pose& pose) override {
+        if (vehicle_owners[handle] != owner || vehicles[handle].state != traffic_vehicles::State::held) return "vehicle is not held";
+        vehicles[handle].pose = pose;
+        return {};
+    }
+    bool vehicle_release(std::uint64_t owner, std::uint64_t handle) override {
+        if (vehicle_owners[handle] != owner) return false;
+        ++vehicle_releases;
+        vehicles[handle].state = traffic_vehicles::State::released;
+        return true;
+    }
+    void vehicle_release_all(std::uint64_t owner) override {
+        ++vehicle_release_alls;
+        for (auto& [id, sample] : vehicles) if (vehicle_owners[id] == owner) sample.state = traffic_vehicles::State::released;
+    }
+    std::string skater_copy(std::string_view plugin, std::optional<SkaterCopyPlace> place) override {
+        calls.push_back(place ? std::format("copy {} at {:.0f} {:.0f} {:.0f} board {}", plugin, place->position[0], place->position[1], place->position[2], place->board)
+                              : std::format("copy {} gone", plugin));
+        copy_on = place.has_value();
+        return {};
+    }
+    bool copy_on{};
+    bool skater_copy_shown() override { return copy_on; }
+    std::string piece_set(std::string_view plugin, std::uint32_t id, std::string_view prefab, const std::array<float, 16>& m) override {
+        if (!prefab.starts_with("lighting/prefabs/")) return "only the game's light rigs";
+        calls.push_back(std::format("piece {} {} {} at {:.0f} {:.0f} {:.0f}", plugin, id, prefab, m[12], m[13], m[14]));
+        return {};
+    }
+    void piece_remove(std::string_view plugin, std::uint32_t id) override { calls.push_back(std::format("piece remove {} {}", plugin, id)); }
+    bool piece_ready(std::string_view, std::uint32_t id) override { return id == 1; }
     void entity_clear(std::string_view plugin) override {
         std::erase_if(entities, [&](const auto& e) { return e.first.first == plugin; });
         calls.push_back("entities clear " + std::string(plugin));
@@ -724,6 +1058,7 @@ struct FakeGame final : Game {
         calls.push_back(std::format("env {} {} {}", kind, key, value));
         return key == "never" ? "refused" : "";
     }
+    std::vector<std::pair<std::string, double>> world_controls() override { return {{"fog", 0}, {"fog_distance", 1.5}, {"clouds", -1}}; }
     std::vector<Destination> destinations() override { return {{"bam", "BAM", "bam"}}; }
     std::vector<LevelInfo> levels() override { return {{"Levels/Game/X/X", "X", true}}; }
     std::string travel(std::string_view kind, std::string_view target) override { calls.push_back(std::format("travel {} {}", kind, target)); return {}; }
@@ -745,6 +1080,28 @@ struct FakeGame final : Game {
             if (owner == plugin) out.push_back(who);
         return out;
     }
+    std::string place_player(std::string_view plugin, std::uint64_t player, std::optional<SkaterPlacement> placement) override {
+        if (!placement) calls.push_back(std::format("place {} {} back", plugin, player));
+        else
+            calls.push_back(std::format("place {} {} at {:.1f} {:.1f} {:.1f} turned {} joint {}{}", plugin, player, placement->position[0], placement->position[1],
+                                        placement->position[2], placement->rotation ? std::format("{:.2f}", (*placement->rotation)[3]) : "no",
+                                        placement->joint ? std::to_string(*placement->joint) : "none", placement->board ? "" : " no board"));
+        return {};
+    }
+    std::map<std::uint64_t, PlayerOutfit> outfits; // what player_outfit() reads
+    std::optional<PlayerOutfit> player_outfit(std::uint64_t player) override {
+        const auto found = outfits.find(player);
+        if (found == outfits.end()) return std::nullopt;
+        return found->second;
+    }
+    std::string hide_items(std::string_view plugin, HiddenItems items) override {
+        std::string line = std::format("hide-items {}", plugin);
+        for (const auto& name : items.everyone) line += " " + name;
+        for (const auto& [player, names] : items.players)
+            for (const auto& name : names) line += std::format(" {}:{}", player, name);
+        calls.push_back(line);
+        return {};
+    }
     void set_nametag(std::string_view plugin, std::uint64_t player, std::string text, std::uint32_t colour) override {
         calls.push_back(std::format("tag {} {} {} {:08x}", plugin, player, text, colour));
     }
@@ -759,6 +1116,8 @@ struct FakeGame final : Game {
         calls.push_back(std::format("notice {} {} {:08x}", plugin, text, colour));
         return {};
     }
+    void set_chat_commands(std::vector<ChatCommandInfo> commands) override { chat_command_list = std::move(commands); }
+    std::vector<ChatCommandCall> take_chat_commands() override { return std::exchange(typed_commands, {}); }
     ThrowdownState throwdowns() override { return throwdown; }
     ClipRef recorded;
     std::vector<std::string> game_clip_names(std::string_view containing, std::size_t most, std::string& why) override {
@@ -836,7 +1195,34 @@ struct FakeGame final : Game {
     std::string current_trick() override { return "kickflip"; }
     std::optional<FlightInput> flight_input(std::string_view) override { return FlightInput{1, 0, 0.5f, 3, 4, true}; }
     std::optional<PadInput> pad = PadInput{0.25f, 0, 0, 0, 0, 1, 0x1000, false};
-    std::optional<PadInput> gamepad() override { return pad; }
+    std::optional<PadInput> gamepad(int controller) override { read_controller = controller; return pad; }
+    std::optional<bool> gameplay_option(std::string_view name) override { return name == "example" ? std::optional<bool>{true} : std::nullopt; }
+    std::string hold_gameplay_option(std::string_view, std::string_view name, std::optional<bool>) override { return name == "example" ? "" : "unknown option"; }
+    std::optional<RailTarget> rail_target() override { return RailTarget{true, true, {0, 0, 1}}; }
+    std::string select_rail_target(std::string_view, std::optional<int>, bool) override { return {}; }
+    std::optional<FlipState> flip_state_result;
+    unsigned flip_state_reads{};
+    std::optional<FlipState> flip_state() override { ++flip_state_reads; return flip_state_result; }
+    std::optional<SkaterFrame> skater_frame() override { return SkaterFrame{{1, 2, 3}, {0, 0, 1}, false, true, false, false, 42}; }
+    std::vector<AnimationValue> animation_values() override { return {{"Animation/Dingo/Bool.Anim.DoingTrick", 1, true, false}, {"Animation/Dingo/Float.Physics.Example", 0.5, false, true}}; }
+    // By name: the two the graph lists, and two it does not (the player pumping, the manual asked for).
+    std::vector<std::string> animation_names_asked;
+    std::string animation_names_level;
+    std::vector<AnimationValue> animation_values(const std::vector<std::string>& names, std::string_view level) override {
+        animation_names_asked = names;
+        animation_names_level = level;
+        std::vector<AnimationValue> out;
+        for (const auto& name : names) {
+            if (name == "Animation/Dingo/Bool.Anim.DoingTrick") out.push_back({name, 1, true, false, true});
+            else if (name == "Animation/Dingo/Bool.Intent.Pumping") out.push_back({name, 1, true, false, false});
+            else if (name == "Animation/Dingo/Enum.Intent.Manual") out.push_back({name, 2, false, false, false});
+        }
+        return out;
+    }
+    std::string set_animation_value(std::string_view name, double) override { return name == "Animation/Dingo/Float.Physics.Example" ? "" : "not a live numeric physics output"; }
+    int read_controller = -1;
+    std::optional<PadInput> written_pad; unsigned written_controller{};
+    std::string write_pad(std::string_view, unsigned controller, std::optional<PadInput> value) override { written_controller = controller; written_pad = value; return {}; }
     std::optional<StickInput> joystick(int device) override {
         if (device > 1) return std::nullopt;
         StickInput stick;
@@ -852,9 +1238,12 @@ struct FakeGame final : Game {
         return {};
     }
     std::uint64_t sound_ids{};
+    bool hold_waves{}; // keep each sound's wave, as a voice still playing does
+    std::vector<std::shared_ptr<const Wave>> held_waves;
     std::uint64_t play_sound(std::string_view plugin, SoundStart sound) override {
         calls.push_back(std::format("sound {} {} {:.2f} {:.2f} {}{}", plugin, sound.wave ? std::to_string(sound.wave->samples.size()) : "motor", sound.volume,
-                                    sound.pitch, sound.loop, sound.position ? std::format(" at {} {} {}", (*sound.position)[0], (*sound.position)[1], (*sound.position)[2]) : ""));
+                                    sound.pitch, sound.loop, sound.position ? std::format(" at {} {} {}", (*sound.position)[0], (*sound.position)[1], (*sound.position)[2]) : sound.listener ? " at listener" : ""));
+        if (hold_waves && sound.wave) held_waves.push_back(std::move(sound.wave));
         return ++sound_ids;
     }
     bool change_sound(std::string_view plugin, std::uint64_t id, const SoundChange& change) override {
@@ -899,7 +1288,7 @@ struct FakeGame final : Game {
     // A plugin's data folder, as a map by "<plugin>/<path>".
     std::map<std::string, std::string> files;
     std::string files_list(std::string_view plugin, std::string_view folder, std::vector<std::string>& names) override {
-        const auto prefix = std::string(plugin) + "/" + (folder.empty() ? "" : std::string(folder) + "/");
+        const auto prefix = std::string(plugin) + "/" + (folder.empty() ? "" : std::string(folder) + (folder.ends_with(':') ? "" : "/"));
         for (const auto& [path, text] : files) {
             if (!path.starts_with(prefix)) continue;
             auto rest = path.substr(prefix.size());
@@ -921,20 +1310,172 @@ struct FakeGame final : Game {
     std::string files_remove(std::string_view plugin, std::string_view path) override {
         return files.erase(std::string(plugin) + "/" + std::string(path)) ? std::string{} : std::string("not found");
     }
+    // The rest of reskate.files over the same made-up files: times kept beside them, a hash that says
+    // what it hashed, and a Recycle Bin that holds what went in.
+    std::map<std::string, double> file_times;
+    std::vector<std::string> recycled;
+    bool recycle_bin_full{};
+    std::string files_info(std::string_view plugin, std::string_view path, FileInfo& found) override {
+        const auto key = std::string(plugin) + "/" + std::string(path);
+        if (const auto file = files.find(key); file != files.end()) {
+            found = {file->second.size(), file_times.contains(key) ? file_times[key] : 1000.0, false};
+            return {};
+        }
+        for (const auto& [name, text] : files)
+            if (name.starts_with(key + "/")) {
+                found = {0, 1000.0, true};
+                return {};
+            }
+        return "not found";
+    }
+    std::string files_move(std::string_view plugin, std::string_view from, std::string_view to) override {
+        const auto found = files.find(std::string(plugin) + "/" + std::string(from));
+        if (found == files.end()) return "not found";
+        files[std::string(plugin) + "/" + std::string(to)] = found->second;
+        files.erase(found);
+        return {};
+    }
+    std::string files_copy(std::string_view plugin, std::string_view from, std::string_view to) override {
+        const auto found = files.find(std::string(plugin) + "/" + std::string(from));
+        if (found == files.end()) return "not found";
+        files[std::string(plugin) + "/" + std::string(to)] = found->second;
+        return {};
+    }
+    std::string files_touch(std::string_view plugin, std::string_view path, double modified) override {
+        const auto key = std::string(plugin) + "/" + std::string(path);
+        if (!files.contains(key)) return "not found";
+        file_times[key] = modified;
+        return {};
+    }
+    std::string files_recycle(std::string_view plugin, const std::vector<std::string>& paths) override {
+        if (recycle_bin_full) return "they could not be put in the Recycle Bin";
+        for (const auto& path : paths)
+            if (!files.contains(std::string(plugin) + "/" + path)) return path + ": not found";
+        for (const auto& path : paths) {
+            files.erase(std::string(plugin) + "/" + path);
+            recycled.push_back(path);
+        }
+        return {};
+    }
+    std::string files_hash(std::string_view plugin, std::string_view path, std::string& digest) override {
+        const auto found = files.find(std::string(plugin) + "/" + std::string(path));
+        if (found == files.end()) return "not found";
+        digest = "hash of " + found->second;
+        return {};
+    }
+    // A data file's place: a made-up path, and a stamp that follows what the file holds.
+    std::string files_place(std::string_view plugin, std::string_view path, std::filesystem::path& file, std::uint64_t& stamp) override {
+        const auto found = files.find(std::string(plugin) + "/" + std::string(path));
+        file = std::filesystem::path("data") / std::string(plugin) / std::string(path);
+        stamp = found == files.end() ? 0 : std::hash<std::string>{}(found->second) | 1;
+        return {};
+    }
+    // reskate.picture: the requests as they came, each one's job done at once (or kept, for the test
+    // to finish), a text half its size wide a byte, and a picture's size by where it is.
+    std::vector<picture::Request> pictures;
+    std::vector<std::shared_ptr<picture::Job>> picture_jobs;
+    bool pictures_wait{};
+    std::string picture_refusal, picture_failure;
+    std::string picture_make(std::string_view plugin, picture::Request request, std::shared_ptr<picture::Job> job) override {
+        if (!picture_refusal.empty()) return picture_refusal;
+        calls.push_back(std::format("picture {} {} {}x{} steps {}", plugin, request.path, request.width, request.height, request.steps.size()));
+        pictures.push_back(std::move(request));
+        picture_jobs.push_back(job);
+        if (!pictures_wait) {
+            job->why = picture_failure;
+            job->done = true;
+        }
+        return {};
+    }
+    // A zip that is a file: what each made-up zip holds, by "<plugin>/<path>"; and the requests to
+    // unpack one as they came, each one's job done at once (or kept, for the test to finish). A zip
+    // that unpacks writes each file's name as its content into the made-up files.
+    std::map<std::string, std::vector<zip_file::Entry>> zips;
+    std::vector<zip_file::Request> unzips;
+    std::vector<std::shared_ptr<zip_file::Job>> unzip_jobs;
+    bool unzips_wait{};
+    std::string unzip_refusal, unzip_failure;
+    std::string zip_list(std::string_view plugin, std::string_view path, std::vector<zip_file::Entry>& entries) override {
+        const auto key = std::string(plugin) + "/" + std::string(path);
+        calls.push_back("zip list " + key);
+        if (!files.contains(key)) return "not found";
+        const auto found = zips.find(key);
+        if (found == zips.end()) return "it is not a zip";
+        entries = found->second;
+        return {};
+    }
+    std::string files_unzip(std::string_view plugin, zip_file::Request request, std::shared_ptr<zip_file::Job> job) override {
+        if (!unzip_refusal.empty()) return unzip_refusal;
+        const auto zip = zips.find(std::string(plugin) + "/" + request.zip);
+        if (zip == zips.end()) return "not found";
+        calls.push_back(std::format("unzip {} {} to {} only {} overwrite {}", plugin, request.zip, request.folder,
+                                    request.all ? std::string("all") : std::to_string(request.only.size()), request.overwrite));
+        if (!unzips_wait) {
+            job->why = unzip_failure;
+            if (unzip_failure.empty())
+                for (const auto& entry : zip->second) {
+                    if (!request.all && std::find(request.only.begin(), request.only.end(), entry.name) == request.only.end()) continue;
+                    const auto between = request.folder.empty() || request.folder.ends_with(':') ? "" : "/";
+                    files[std::string(plugin) + "/" + request.folder + between + entry.name] = entry.name;
+                    ++job->count;
+                }
+            job->done = true;
+        }
+        unzips.push_back(std::move(request));
+        unzip_jobs.push_back(std::move(job));
+        return {};
+    }
+    std::optional<double> picture_text_width(std::string_view, const picture::File& font, std::string_view text, float size) override {
+        if (font.name.find("missing") != std::string::npos) return std::nullopt;
+        return static_cast<double>(text.size()) * size * 0.5;
+    }
+    // A plugin's own fonts as the fake reads them, at a size of 20: one named "unreadable" cannot be
+    // read; one named "digits" has the digits (14 wide) and a colon (6) and nothing else; any other has
+    // every character to 127 (8 wide, in a box) and an e with an acute accent (9).
+    std::vector<std::string> font_asks;
+    std::shared_ptr<const plugin_ui::detail::FontMetrics> plugin_font_metrics(std::string_view plugin, std::string_view path,
+                                                                              const std::filesystem::path& file) override {
+        font_asks.push_back(std::format("{} {}", plugin, path));
+        std::error_code error;
+        if (path.find("unreadable") != std::string_view::npos || !std::filesystem::is_regular_file(file, error)) return nullptr;
+        auto metrics = std::make_shared<plugin_ui::detail::FontMetrics>();
+        metrics->own = true;
+        metrics->size = 20;
+        metrics->ascent = 16;
+        if (path.find("digits") != std::string_view::npos) {
+            metrics->lacks.fill(true);
+            for (int c = '0'; c <= ':'; ++c) {
+                metrics->lacks[static_cast<std::size_t>(c - 32)] = false;
+                metrics->advance[static_cast<std::size_t>(c - 32)] = c == ':' ? 6.0f : 14.0f;
+                metrics->box[static_cast<std::size_t>(c - 32)] = {2, 2, 12, 16};
+            }
+        } else {
+            metrics->advance.fill(8);
+            metrics->box.fill({1, 3, 7, 16});
+            metrics->lacks[127 - 32] = true;
+            metrics->wide = {{0xe9, 9.0f}};
+        }
+        return metrics;
+    }
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> picture_size(std::string_view plugin, const picture::File& file) override {
+        if (!file.data.empty()) {
+            if (!files.contains(std::string(plugin) + "/" + file.data)) return std::nullopt;
+            return std::pair<std::uint32_t, std::uint32_t>{64, 32};
+        }
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(file.file, error)) return std::nullopt;
+        return std::pair<std::uint32_t, std::uint32_t>{256, 128};
+    }
     std::optional<DialogSpec> dialog;
     std::string dialog_open(std::string_view plugin, const DialogSpec& spec) override {
         calls.push_back(std::format("dialog {} {} rows {} buttons {}", plugin, spec.id, spec.rows.size(), spec.buttons.size()));
         dialog = spec;
         return {};
     }
-    // SmokeyDawg58's editor reads the pad and the window's focus.
-    std::optional<std::uint32_t> pad_bits_now;
+    // The window's focus (reskate.input.focus), and how often it was read.
     InputFocus focus_now{};
-    std::optional<std::uint32_t> pad_bits(bool) override { return pad_bits_now; }
     unsigned focus_reads{};
     InputFocus input_focus() override { ++focus_reads; return focus_now; }
-    std::optional<Cursor> cursor_now;
-    std::optional<Cursor> cursor() override { return cursor_now; }
     void dialog_close(std::string_view plugin, std::string_view id) override { calls.push_back(std::format("dialog close {} {}", plugin, id)); }
     std::string skater_push(std::string_view plugin, const Vec3& v) override {
         calls.push_back(std::format("push {} {:.0f} {:.0f} {:.0f}", plugin, v[0], v[1], v[2]));
@@ -1017,6 +1558,12 @@ struct FakeGame final : Game {
     }
     Track track() override { return now_playing; }
     std::string music(std::string_view command) override { calls.push_back("music " + std::string(command)); return {}; }
+    bool spatialize_music(std::optional<MusicSpatial> spatial) override {
+        if (!spatial) calls.push_back("spatial off");
+        else calls.push_back(std::format("spatial {:.2f} {:.2f} {:.2f} {:.2f} {} {:.2f} {}", spatial->left, spatial->right, spatial->lpf_left, spatial->lpf_right,
+                                         spatial->itd, spatial->env, spatial->mute_loops));
+        return spatial.has_value();
+    }
     Progress progress() override { return {true, {{"historic", "Historic", 4}}, {{"c1", "line", "historic", 2, 1, 3}}, 1500, 9000, 2}; }
     std::optional<std::string> setting(std::string_view name) override {
         if (std::find(render_settings.begin(), render_settings.end(), name) != render_settings.end()) return "true";
@@ -1034,22 +1581,26 @@ struct FakeGame final : Game {
     std::vector<std::pair<std::string, std::string>> take_presses() override { return std::exchange(presses, {}); }
     void release(std::string_view plugin) override {
         released.emplace_back(plugin);
+        score_lines.release(plugin);
         entity_clear(plugin);
         effects_clear(plugin);
         viewmodel_unload(plugin);
         board_material::detail::release(declared_holds, plugin, std::nullopt, std::nullopt);
+        std::vector<std::uint64_t> ids;
+        for (const auto& [id, owner] : physics_owners) if (owner == plugin) ids.push_back(id);
+        for (auto id : ids) (void)object_physics(plugin, id, std::nullopt);
+        marker_feed.erase(std::string(plugin));
+        if (auto it = ui_models.find(std::string(plugin)); it != ui_models.end())
+            for (auto& [name, value] : it->second) { (void)name; value = 0; }
     }
-    // The game menu, its item grid, what is worn, and a screen capture of something turning once
-    // every `turning` frames (reskate.capture, room.turn, menu.game/grid, outfit.board).
+    // The game menu, and a screen capture of something turning once every `turning` frames
+    // (reskate.capture, room.turn, menu.game).
     GameMenu menu_now;
     unsigned menu_reads{};
-    std::optional<MenuGrid> grid_now;
-    std::vector<WornItem> board_now, outfit_now;
     std::vector<std::string> render_settings; // more settings, each on
     CaptureStatus capture_now{"idle"};
     double turning = 100;
     std::vector<CaptureStart> capture_starts;
-    std::vector<CaptureSave> capture_saves;
     float turned{};
     std::optional<RoomPose> preview;
     std::optional<RoomPose> room_pose(bool skater) override {
@@ -1063,9 +1614,8 @@ struct FakeGame final : Game {
         return {};
     }
     GameMenu game_menu() override { ++menu_reads; return menu_now; }
-    std::optional<MenuGrid> menu_grid() override { return grid_now; }
-    std::vector<WornItem> board_parts() override { return board_now; }
-    std::vector<WornItem> outfit_worn() override { return outfit_now; }
+    MenuState menu_state_now; // what is up over the game (menu.state, menu_changed)
+    MenuState menu_state() override { return menu_state_now; }
     std::string capture_start(std::string_view plugin, const CaptureStart& request) override {
         capture_starts.push_back(request);
         capture_now = {"recording"};
@@ -1089,8 +1639,7 @@ struct FakeGame final : Game {
         for (std::uint32_t n = 0; n < capture_now.taken; ++n) out.push_back(n);
         return out;
     }
-    std::string capture_save(std::string_view, const CaptureSave& request) override {
-        capture_saves.push_back(request);
+    std::string capture_save(std::string_view, const CaptureSave&) override {
         capture_now = {"saving", capture_now.taken, capture_now.taken};
         return {};
     }
@@ -1098,17 +1647,7 @@ struct FakeGame final : Game {
         calls.push_back(std::format("reveal {} {}", plugin, folder));
         return {};
     }
-    // Keys held, the keys and pad buttons kept from the game, the items worn on top and what the item
-    // grid was asked to show and mark (Item Tabs).
-    std::set<int> keys_held;
-    bool key_down(int virtual_key) override { return keys_held.contains(virtual_key); }
-    // The game window has the focus and nothing is in the way (reskate.input.allowed): off unless a test says so.
-    bool input_open{};
-    bool input_allowed() override { return input_open; }
-    std::vector<std::uint8_t> kept_keys;
-    std::uint16_t kept_buttons{};
-    void game_keys(std::string_view, std::vector<std::uint8_t> keys) override { kept_keys = std::move(keys); }
-    void game_buttons(std::string_view, std::uint16_t hidden, std::uint16_t, bool) override { kept_buttons = hidden; }
+    // The items worn on top, and what the item grid was asked to show.
     std::vector<std::string> on_top_now;
     static std::string joined(const std::vector<std::string>& list) {
         std::string out;
@@ -1121,14 +1660,49 @@ struct FakeGame final : Game {
         return {};
     }
     OnTop outfit_on_top_state(std::string_view) override { return {on_top_now, on_top_now, {}}; }
-    std::optional<std::vector<std::string>> grid_shown;
-    std::vector<std::string> grid_marked;
     std::string grid_show(std::string_view plugin, std::optional<std::vector<std::string>> keys) override {
         calls.push_back(keys ? std::format("show {} [{}]", plugin, joined(*keys)) : std::format("show {} none", plugin));
-        grid_shown = std::move(keys);
         return {};
     }
-    void grid_mark(std::string_view, std::vector<std::string> keys) override { grid_marked = std::move(keys); }
+    // Item origins and the player's starred keys, as reskate.mods.item_origins and reskate.menu.favorites read them.
+    struct OriginRow {
+        std::string key;
+        bool from_mod{};
+        bool game_item{};
+        std::string folder, title, author, version;
+    };
+    bool origins_ready{};
+    std::vector<OriginRow> origin_rows;
+    ItemFacts item_facts(const std::vector<std::string>& keys) override {
+        ItemFacts out;
+        out.ready = origins_ready;
+        if (!origins_ready) return out;
+        const auto lower = [](std::string_view text) {
+            std::string folded(text);
+            for (auto& c : folded)
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            return folded;
+        };
+        out.facts.resize(keys.size());
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const auto wanted = lower(keys[i]);
+            for (const auto& row : origin_rows)
+                if (lower(row.key) == wanted) {
+                    out.facts[i] = {row.from_mod, row.game_item, row.folder, row.title, row.author, row.version};
+                    break;
+                }
+        }
+        return out;
+    }
+    bool favorites_ready{};
+    std::string favorites_why = "not loaded";
+    std::vector<std::string> favorite_keys;
+    std::uint64_t favorite_generation{};
+    MenuFavorites menu_favorites() override {
+        if (!favorites_ready) return {false, favorites_why, {}, favorite_generation};
+        return {true, {}, favorite_keys, favorite_generation};
+    }
+    std::uint64_t favorites_generation() override { return favorite_generation; }
     bool called(std::string_view part) const {
         return std::any_of(calls.begin(), calls.end(), [&](const auto& c) { return c.find(part) != std::string::npos; });
     }
@@ -1147,6 +1721,7 @@ struct TestEnvironment final : Environment {
     std::optional<SkaterState> local_skater;
     bool teleport_forbidden{}, teleport_unavailable{};
     std::vector<std::pair<Vec3, float>> teleports;
+    std::vector<std::optional<bool>> teleport_equipment;
     int rays{};
     unsigned skater_reads{};
     std::optional<SkaterState> skater() override { ++skater_reads; return local_skater; }
@@ -1195,12 +1770,20 @@ struct TestEnvironment final : Environment {
         return true;
     }
     std::vector<HttpResponse> take_http_responses() override { return std::exchange(responses, {}); }
+    std::map<std::uint64_t, HttpProgress> http_going;
+    std::vector<std::uint64_t> http_cancelled;
+    std::optional<HttpProgress> http_progress(std::string_view, std::uint64_t id) override {
+        const auto found = http_going.find(id);
+        return found == http_going.end() ? std::nullopt : std::optional<HttpProgress>(found->second);
+    }
+    void http_cancel(std::string_view, std::uint64_t id) override { http_cancelled.push_back(id); }
     FakeGame fake;
     Game& game() override { return fake; }
-    Teleport teleport(std::string_view, const Vec3& position, float heading) override {
+    Teleport teleport(std::string_view, const Vec3& position, float heading, std::optional<bool> on_board = std::nullopt) override {
         if (teleport_forbidden) return Teleport::forbidden;
         if (teleport_unavailable || !local_skater) return Teleport::unavailable;
         teleports.emplace_back(position, heading);
+        teleport_equipment.push_back(on_board);
         return Teleport::sent;
     }
     std::optional<Vec3> raycast(const Vec3& from, const Vec3& to) override {
@@ -1240,6 +1823,176 @@ Candidate package(const std::string& id, const std::map<std::string, std::string
 }
 Candidate script(const std::string& id, const std::string& main, const std::string& permissions = "") {
     return package(id, {{manifest_file, manifest(permissions)}, {"plugin/main.lua", main}});
+}
+
+void running(const Host& host, std::string_view id, const TestEnvironment& environment);
+
+void the_time_of_day_and_world_controls_are_read() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("melt", R"(
+        assert(reskate.world.time() == "afternoon")
+        assert(reskate.world.controls_text() == "fog=1\nfog_distance=0.5\n")
+        assert(reskate.world.set_atmosphere({["Fog.Enable"] = 1, ["Fog.FogColor"] = "0,1450,2500"}))
+        assert(not pcall(reskate.world.set_atmosphere, {["Fog.Enable"] = true}), "a value is a number or text")
+    )", R"("world.environment")")});
+    running(host, "melt", environment);
+    TestEnvironment denied_environment;
+    Host denied(denied_environment, Side::client);
+    denied.apply({script("melt-denied", R"(
+        assert(not pcall(reskate.world.time), "needs world.environment")
+        assert(not pcall(reskate.world.controls_text), "needs world.environment")
+        assert(not pcall(reskate.world.set_atmosphere, {["Fog.Enable"] = 0}), "needs world.environment")
+    )")});
+    running(denied, "melt-denied", denied_environment);
+    check(denied_environment.fake.atmosphere_set.empty(), "a plugin without world.environment set no atmosphere");
+}
+
+void the_skater_surface_sound_is_set_for_some_fields() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("surface-sound", R"(
+        assert(reskate.skater.surface_sound(0xd60, {1, 3}))
+        assert(not pcall(reskate.skater.surface_sound, 0xd60, {19}), "fields are 1 to 18")
+        assert(not pcall(reskate.skater.surface_sound, 0.5), "a fraction is no surface")
+        assert(not pcall(reskate.skater.surface_sound, -1), "a negative is no surface")
+        assert(not pcall(reskate.skater.surface_sound, 116 * 64), "material slot 116 is past the game's grid")
+        assert(not pcall(reskate.skater.surface_sound, 116 * 524288), "property slot 116 is past the game's grid")
+        assert(not pcall(reskate.skater.surface_sound, 0xffffffff), "a word of every bit names no surface")
+        assert(reskate.skater.surface_sound(115 * 64 + 115 * 524288), "the grid's last slots are surfaces")
+        assert(reskate.skater.surface_sound(0xd60, {1, 3}))
+    )", R"("skater.control")")});
+    running(host, "surface-sound", environment);
+    check(environment.fake.surface_set == 0xd60u && environment.fake.surface_fields == 0b101u,
+          "surface_sound passes the surface word and its fields on");
+    TestEnvironment denied_environment;
+    Host denied(denied_environment, Side::client);
+    denied.apply({script("surface-denied", R"(
+        assert(not pcall(reskate.skater.surface_sound, 7), "needs skater.control")
+    )")});
+    running(denied, "surface-denied", denied_environment);
+    check(!denied_environment.fake.surface_set, "a plugin without skater.control set no surface sound");
+}
+
+void a_variant_can_wait_for_the_next_launch() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("variant-chooser", R"(
+        assert(reskate.package.choose("snowskate"))
+        assert(reskate.package.choose("standard", {now = false}))
+        assert(reskate.package.choose("standard", {now = true}))
+        assert(not pcall(reskate.package.choose, "standard", 7), "options are a table")
+    )", R"("variants")")});
+    running(host, "variant-chooser", environment);
+    const std::vector<std::pair<std::string, bool>> expected{{"snowskate", true}, {"standard", false}, {"standard", true}};
+    check(environment.fake.chosen_variants == expected, "choose keeps a variant for the next launch only when now is false");
+    // Without the permission it is refused, for the next launch as well as now.
+    TestEnvironment denied_environment;
+    Host denied(denied_environment, Side::client);
+    denied.apply({script("variant-denied", R"(
+        assert(not pcall(reskate.package.choose, "standard", {now = false}), "needs variants")
+        assert(not pcall(reskate.package.choose, "standard"), "needs variants")
+    )")});
+    running(denied, "variant-denied", denied_environment);
+    check(denied_environment.fake.chosen_variants.empty(), "a plugin without variants chose no variant");
+}
+
+void a_plugin_holds_a_trainer_preset() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("preset-holder", R"(
+        assert(reskate.trainer.hold_preset("SnowSkate", {["PhysicsMode.JumpMaxHeight"] = 1.29, ["trick.gravity"] = 1.15}))
+        assert(reskate.trainer.hold_preset(nil))
+        assert(not pcall(reskate.trainer.hold_preset, "", {a = 1}), "a name is needed")
+        assert(not pcall(reskate.trainer.hold_preset, "x", {}), "a value is needed")
+        assert(not pcall(reskate.trainer.hold_preset, "x", {a = "high"}), "values are numbers")
+    )", R"("trainer")")});
+    running(host, "preset-holder", environment);
+    const auto& held = environment.fake.trainer_presets;
+    check(held.size() == 2 && held[0] && held[0]->first == "SnowSkate" && held[0]->second.size() == 2 &&
+              held[0]->second.contains("physicsmode.jumpmaxheight") && held[0]->second.at("trick.gravity") == 1.15 && !held[1],
+          "a preset is held with its values (ids in lower case), then let go");
+
+    // Without the permission it is refused.
+    TestEnvironment denied_environment;
+    Host denied(denied_environment, Side::client);
+    denied.apply({script("preset-denied", R"(
+        local ok, why = pcall(reskate.trainer.hold_preset, "SnowSkate", {a = 1})
+        assert(not ok and why:find("trainer", 1, true), tostring(why))
+    )")});
+    running(denied, "preset-denied", denied_environment);
+    check(denied_environment.fake.trainer_presets.empty(), "a plugin without trainer held a trainer preset");
+}
+
+void traffic_vehicles_are_permissioned_bounded_and_released() {
+    using traffic_vehicles::Quaternion;
+    Quaternion zero{};
+    check(!traffic_vehicles::normalize(zero), "a zero quaternion was accepted");
+    Quaternion double_identity{0, 0, 0, 2};
+    check(traffic_vehicles::normalize(double_identity) && double_identity[3] == 1,
+          "a finite quaternion was not normalized");
+    check(traffic_vehicles::parent_candidate(11, 12, {0, 0, 0}, {0, 0, 9}, 1) &&
+          !traffic_vehicles::parent_candidate(11, 12, {0, 0, 0}, {0, 0, 11}, 1) &&
+          !traffic_vehicles::parent_candidate(11, 12, {0, 0, 0}, {0, 0, 1}, 4),
+          "parent climb exceeded its distance or depth bounds");
+    check(traffic_vehicles::agent_candidate(0x310000000100, 0x930200000100, {0, 0, 0}, {0.2f, 0, 0}) &&
+          !traffic_vehicles::agent_candidate(0x310000000100, 0x310000000200, {0, 0, 0}, {0.2f, 0, 0}) &&
+          !traffic_vehicles::agent_candidate(0x310000000100, 0x930200000100, {0, 0, 0}, {2, 0, 0}),
+          "agent choice ignored its id range or proximity");
+
+    TestEnvironment denied_environment; Host denied(denied_environment, Side::client);
+    denied_environment.fake.vehicle_pick_owner = 0x310000000100;
+    denied.apply({script("vehicle-denied", R"(
+        local v=vector.create
+        local ok,why=pcall(reskate.world.vehicles.take,v(0,0,0),v(0,0,2))
+        assert(not ok and why:find('world.vehicles',1,true),tostring(why))
+    )")});
+    running(denied, "vehicle-denied", denied_environment);
+    check(!denied_environment.fake.vehicle_takes && !denied_environment.fake.world_picks,
+          "a plugin without world.vehicles reached the world query");
+
+    TestEnvironment environment; Host host(environment, Side::client);
+    auto& game = environment.fake;
+    game.vehicle_pick_owner = 0x310000000100;
+    host.apply({script("vehicle-holder", R"(
+        local v=vector.create
+        local V=reskate.world.vehicles
+        assert(not pcall(V.take,v(0,0,0),v(1001,0,0)),"long ray")
+        assert(not pcall(V.take,v(math.huge,0,0),v(0,0,0)),"nonfinite ray")
+        local none,why=V.take(v(0,51,0),v(0,52,0))
+        assert(none==nil and why=="nothing hit",tostring(why))
+        local car=assert(V.take(v(0,0,0),v(0,0,2)))
+        assert(car:state()=="finding" and car:state()=="held")
+        local position,rotation=car:pose()
+        assert(position and rotation[4]==1)
+        assert(not pcall(car.set_pose,car,v(1,2,3),{0,0,0,0}),"zero rotation")
+        assert(not pcall(car.set_pose,car,v(1,2,3),{0,0,0,math.huge}),"nonfinite rotation")
+        assert(car:set_pose(v(4,5,6),{0,0,0,2}))
+        position,rotation=car:pose()
+        assert(position.x==4 and rotation[4]==1,"pose reached game normalized")
+        assert(car:release() and car:state()=="released")
+        for i=1,4 do assert(V.take(v(0,0,0),v(0,0,2))) end
+        none,why=V.take(v(0,0,0),v(0,0,2))
+        assert(none==nil and why=="too many vehicles",tostring(why))
+    )", R"("world.vehicles")")});
+    running(host, "vehicle-holder", environment);
+    check(game.vehicle_takes == 6 && game.vehicle_releases == 1 && game.vehicles.size() == 5 &&
+          game.vehicles.at(1).pose.position == Vec3{4, 5, 6},
+          "vehicle pose, release or four-vehicle limit did not reach the fake game");
+    host.apply({});
+    check(game.vehicle_release_alls >= 1 && std::ranges::all_of(game.vehicles, [](const auto& item) {
+              return item.second.state == traffic_vehicles::State::released;
+          }), "unloading the plugin left vehicles held");
+
+    TestEnvironment failed_environment; Host failed(failed_environment, Side::client);
+    failed_environment.fake.vehicle_pick_owner = 0x310000000100;
+    failed_environment.fake.vehicle_take_refusal = "layout differs";
+    failed.apply({script("vehicle-refused", R"(
+        local v=vector.create
+        local car,why=reskate.world.vehicles.take(v(0,0,0),v(0,0,2))
+        assert(car==nil and why=="layout differs",tostring(why))
+    )", R"("world.vehicles")")});
+    running(failed, "vehicle-refused", failed_environment);
 }
 
 Status status_of(const Host& host, std::string_view id) {
@@ -1306,6 +2059,10 @@ void effects_require_resident_roots() {
     try { (void)parse_manifest(manifest(R"("events.physics.geometry")")); }
     catch (const std::exception&) { denied = true; }
     check(denied, "Geometry does not bypass the base physics permission");
+    denied = false;
+    try { (void)parse_manifest(manifest(R"("world.physics.reuse")")); }
+    catch (const std::exception&) { denied = true; }
+    check(denied, "Body reuse does not come without the world physics permission");
 }
 
 void expired_effects_return_their_quota() {
@@ -1320,23 +2077,75 @@ void expired_effects_return_their_quota() {
         local fx = reskate.effects
         local m = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1}
         reskate.console.command("fxfill", "", function()
-            for i=1,24 do assert(fx.particle("effects/reskate/test/ebp_spark", m)) end
+            for i=1,64 do assert(fx.particle("effects/reskate/test/ebp_spark", m)) end
             for i=1,2048 do assert(fx.decal("world/materials/decal/reskate_test/stain_dv", m)) end
             assert(fx.particle("effects/reskate/test/ebp_spark", m) == nil)
             assert(fx.decal("world/materials/decal/reskate_test/stain_dv", m) == nil)
         end)
     )"}})});
     auto& game = environment.fake;
-    check(host.run_console("fxfill") && game.effects.size() == 2072, "Both effect quotas can be filled");
+    check(host.run_console("fxfill") && game.effects.size() == 2112, "Both effect quotas can be filled");
     game.effects.clear(); // Ten-minute native expiry, with no change to the world epoch.
     ticks(host, environment, 1);
-    check(host.run_console("fxfill") && game.effects.size() == 2072, "Expiry returns both quotas without Lua release/clear");
+    check(host.run_console("fxfill") && game.effects.size() == 2112, "Expiry returns both quotas without Lua release/clear");
     ticks(host, environment, 1);
     game.effects.clear();
     ++game.effect_epoch;
     // A console call can arrive after the native reset but before Plugin::tick.
-    check(host.run_console("fxfill") && game.effects.size() == 2072, "A reset returns quota even before the next VM tick");
+    check(host.run_console("fxfill") && game.effects.size() == 2112, "A reset returns quota even before the next VM tick");
     running(host, "effects-expire", environment);
+}
+
+void game_effects_need_their_own_permission() {
+    // effects.game cannot stand alone, and is a known permission.
+    bool refused = false;
+    try { (void)parse_manifest(manifest(R"("effects.game")")); } catch (const std::exception&) { refused = true; }
+    check(refused, "effects.game without effects is refused");
+    check(parse_manifest(manifest(R"("effects", "effects.game")")).permissions.contains("effects.game"), "effects.game is a permission");
+    check(game_effect_asset("effects/environments/effectblueprints/ebp_env_thick_smoke_popup") &&
+          !game_effect_asset("effects/reskate/test/ebp_spark") && !game_effect_asset("world/materials/decal/reskate_test/stain_dv") &&
+          !game_effect_asset("/effects/a") && !game_effect_asset("effects//a") && !game_effect_asset("Effects/A") && !game_effect_asset(""),
+          "A game effect's name is a plain asset path that is not a mod's own");
+
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    // Without effects.game, a plugin with effects still cannot name one of the game's.
+    host.apply({package("fx-private-only", {{manifest_file, manifest(R"("effects", "console")")}, {"plugin/main.lua", R"(
+        local m = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1}
+        reskate.console.command("fxstock", "", function()
+            local ok, why = pcall(reskate.effects.particle, "effects/environments/effectblueprints/ebp_env_thick_smoke_popup", m)
+            assert(not ok and why:find("effects.game"), tostring(why))
+            ok, why = pcall(reskate.effects.load, "win32/effects/gestures/effectblueprints/ebp_x_bundle", "effects/gestures/effectblueprints/ebp_x")
+            assert(not ok and why:find("effects.game"), tostring(why))
+        end)
+    )"}})});
+    check(host.run_console("fxstock") && environment.fake.effects.empty() && environment.fake.effect_bundles.empty(),
+          "A plugin without effects.game cannot play the game's effects or ask for its bundles");
+
+    // With it, the game's particle effects play; decals and the plugin's own undeclared names do not.
+    host.apply({package("fx-game", {{manifest_file, manifest(R"("effects", "effects.game", "console")")}, {"plugin/main.lua", R"(
+        local m = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1}
+        reskate.console.command("fxgame", "", function()
+            assert(reskate.effects.particle("effects/environments/effectblueprints/ebp_env_thick_smoke_popup", m))
+            assert(not pcall(reskate.effects.decal, "world/materials/decal/some_game_decal", m))
+            assert(not pcall(reskate.effects.particle, "effects/reskate/test/undeclared", m))
+            assert(not pcall(reskate.effects.particle, "Effects/Upper", m))
+            -- One of the game's effect bundles can be asked for; only those under win32/effects/.
+            local bundle = "win32/effects/gestures/effectblueprints/ebp_gesture_metaldance_flameburst_bundle"
+            local effect = "effects/gestures/effectblueprints/ebp_gesture_metaldance_flameburst"
+            assert(reskate.effects.load(bundle, effect) == "loading")
+            assert(reskate.effects.load(bundle, effect) == "ready")
+            assert(not pcall(reskate.effects.load, "win32/levels/game/bam_levelroot/bam_levelroot", effect))
+            assert(not pcall(reskate.effects.load, bundle, "effects/reskate/test/ebp_spark"))
+        end)
+    )"}})});
+    check(host.run_console("fxgame") && environment.fake.effects.size() == 1 &&
+          environment.fake.effects.begin()->second.request.game &&
+          environment.fake.effects.begin()->second.request.asset == "effects/environments/effectblueprints/ebp_env_thick_smoke_popup",
+          "A plugin with effects.game plays one of the game's particle effects, marked as the game's");
+    check(environment.fake.effect_bundles.size() == 2 &&
+          environment.fake.effect_bundles.front().first == "win32/effects/gestures/effectblueprints/ebp_gesture_metaldance_flameburst_bundle",
+          "It can ask for one of the game's effect bundles, and nothing outside win32/effects/ reaches the game");
 }
 
 void plugins_render_private_effects() {
@@ -1395,7 +2204,7 @@ void plugins_render_private_effects() {
         broken=table.clone(m); broken[1]=0
         assert(not pcall(fx.particle,p,broken))
         assert(not pcall(fx.decal,d,m,{lift=2}))
-        for i=1,24 do assert(fx.particle(p,m)) end
+        for i=1,64 do assert(fx.particle(p,m)) end
         assert(fx.particle(p,m)==nil,"particle quota")
         for i=1,2048 do assert(fx.decal(d,m,{attach=true,lift=.04})) end
         assert(fx.decal(d,m)==nil,"decal quota")
@@ -1655,6 +2464,15 @@ void plugin_approval_follows_the_plugins_own_files() {
           "Permissions come under a category each, the riskiest first");
     const auto sound = std::find_if(groups.begin(), groups.end(), [](const auto& g) { return g.category == "SOUND"; });
     check(sound != groups.end() && sound->phrases.size() == 2 && sound->risk == Risk::grey, "A category lists each of its permissions once");
+    const auto input_groups = permission_groups(parse_manifest(manifest(R"("input", "input.write")")));
+    check(input_groups.size() == 1 && input_groups.front().category == "INPUT" &&
+          input_groups.front().phrases.size() == 2 && input_groups.front().risk == Risk::amber &&
+          approval_prompt(input_groups).find("controller input while you play") != std::string::npos,
+          "Controller replacement is disclosed in the player's input approval group");
+    const auto write_prompt = approval_prompt(permission_groups(parse_manifest(manifest(R"("input.write")"))));
+    check(write_prompt.find("controller input while you play") != std::string::npos &&
+          write_prompt.find("bind keys") == std::string::npos,
+          "Write-only input permission does not claim controller-reading or bind access");
     const auto none = permission_groups(parse_manifest(manifest()));
     check(none.size() == 1 && none.front().category == "BASIC" && none.front().risk == Risk::grey &&
               none.front().phrases.front().starts_with("No special permissions"),
@@ -1689,6 +2507,8 @@ void plugin_approval_follows_the_plugins_own_files() {
     for (const auto name : known_permissions()) {
         auto requested = std::string("\"") + std::string(name) + "\"";
         if (name == "events.physics.geometry") requested = R"("events.physics", "events.physics.geometry")";
+        if (name == "world.physics.reuse") requested = R"("world.physics", "world.physics.reuse")";
+        if (name == "effects.game") requested = R"("effects", "effects.game")";
         const auto requested_prompt = approval_prompt(permission_groups(parse_manifest(manifest(requested))));
         check(requested_prompt.find("\n- ") != std::string::npos && requested_prompt.find("No special permissions") == std::string::npos,
               "A request for " + std::string(name) + " has a capability summary");
@@ -1698,6 +2518,9 @@ void plugin_approval_follows_the_plugins_own_files() {
         if (name == "events.physics.geometry")
             check(requested_prompt.find("Follow detailed skater physics, including geometry, each step") != std::string::npos,
                   "The geometry permission says it adds detailed physics geometry");
+        if (name == "hud.score")
+            check(requested_prompt.find("its own tricks and points in skate.'s score HUD (they never count)") != std::string::npos,
+                  "The score HUD permission says what it shows never counts");
     }
 
     // Every requested permission group contributes a capability summary, while the card remains bounded.
@@ -1965,6 +2788,275 @@ void plugins_can_inspect_later_partial_failure_without_acknowledging_unmeasured_
     check(environment.fake.body_submissions == 2 && environment.fake.owned.at(1).mailbox.failed, "partial command was replayed or failed mailbox reopened");
 }
 
+// A plugin that reads, acknowledges and submits on every tick, driven through frames in the two
+// orders the game runs them in, as counted there per frame. 'f' is the full-rate order: clock
+// edge, three synchronizer calls on listed wrappers, tick, three more calls. 'h' is the half-rate
+// order: clock edge, tick, three calls, where the tick that reads sample N+1 still finds its
+// command for N queued. Either way, and across changes of order, every tick's command is
+// accepted and one is applied on every step, each in the step after its own epoch.
+void plugins_command_every_step_when_the_tick_precedes_the_synchronizer() {
+    for (const std::string_view order : {"ffffffff", "hhhhhhhh", "hhhffffhhhhfff", "fhfhhffhhf"}) {
+        TestEnvironment environment;
+        Host host(environment, Side::client);
+        host.apply({script("body-every-step", R"(
+            local P, v = reskate.world.physics, vector.create
+            local h = assert(P.create({mass = 12, inertia = v(2, 3, 4), position = v(0, 2, 0), rotation = {0, 0, 0, 1},
+                capsules = {{a = v(0, 0, 0), b = v(0, .5, 0), radius = .1}}}))
+            local last_produced, acknowledged, most_rows = nil, 0, 0
+            local waiting = {}
+            reskate.on("tick", function()
+                local sample = assert(P.read(h))
+                while #waiting > 0 do
+                    local r = assert(P.receipt(h))
+                    assert(r.sequence == waiting[1], "the oldest receipt is not the oldest command")
+                    if r.outcome == "queued" then break end
+                    assert(r.outcome == "applied" and r.force_attempted and r.torque_attempted, "a command ended as " .. r.outcome)
+                    if not r.successor then break end
+                    local produced = tonumber(r.produced_serial)
+                    assert(produced == tonumber(r.requested_serial) + 1, "a command was applied on another step than the one after its epoch")
+                    assert(last_produced == nil or produced == last_produced + 1, "a step went without a command")
+                    last_produced = produced
+                    assert(P.acknowledge(h, r.sequence))
+                    table.remove(waiting, 1)
+                    acknowledged += 1
+                end
+                local ok, why, id = P.submit(h, sample.epoch, {force = v(0, 20, 0)})
+                assert(ok and why == nil, "a tick's command was refused: " .. tostring(why))
+                table.insert(waiting, id)
+                most_rows = math.max(most_rows, #waiting)
+                assert(not P.submit(h, sample.epoch, {}), "one measured epoch was commanded twice")
+                reskate.log("every-step acknowledged=" .. acknowledged .. " most_rows=" .. most_rows)
+            end)
+        )", R"("world.physics")")});
+        running(host, "body-every-step", environment);
+        auto& fake = environment.fake;
+        unsigned taken{};
+        for (const char kind : order) {
+            fake.body_clock_step();
+            // Of a frame's calls at most one takes a command: the first before a full-rate
+            // frame's tick, or the first after a half-rate frame's.
+            if (kind != 'h') for (unsigned call = 0; call < 3; ++call) taken += fake.body_synchronizer_call();
+            ticks(host, environment, 1);
+            const auto before = taken;
+            for (unsigned call = 0; call < 3; ++call) taken += fake.body_synchronizer_call();
+            check(kind == 'h' || taken == before, "order " + std::string(order) + ": a call after the tick took the command for the step it read");
+            running(host, "body-every-step", environment);
+        }
+        const auto frames = static_cast<unsigned>(order.size());
+        const auto& box = fake.owned.at(1).mailbox;
+        check(fake.body_submissions == frames && taken == frames - 1 && box.last_serial == fake.owned.at(1).sample.epoch.serial - 1,
+            "order " + std::string(order) + ": submitted " + std::to_string(fake.body_submissions) + " commands, applied " + std::to_string(taken) +
+            " in " + std::to_string(frames) + " frames\n" + environment.all());
+        // A result is acknowledged two ticks after its command, and the plugin never holds more
+        // than two receipts after its submit: the same in both orders.
+        check(environment.logged("every-step acknowledged=" + std::to_string(frames - 2) + " most_rows=2"), "order " + std::string(order) + "\n" + environment.all());
+        for (std::size_t i = 0; i < box.count; ++i) {
+            const auto outcome = box.receipts[(box.head + i) % box.receipts.size()].outcome;
+            check(outcome == owned_body::Outcome::applied || outcome == owned_body::Outcome::queued, "a command expired or was rejected");
+        }
+    }
+}
+// How a plugin learns, before it relies on it, that this runtime queues a second command:
+// reskate.world.physics.limits() returns {pending_commands = 2}. A runtime whose inbox holds one
+// command has no limits function. It needs world.physics like every other call there, runs on
+// the client only, and nothing readable without the permission says the number.
+void plugins_read_how_many_commands_a_body_holds_pending() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("physics-limits", R"(
+        local P, v = reskate.world.physics, vector.create
+        local limits = P.limits()
+        assert(type(limits) == "table" and getmetatable(limits) == nil, "limits is a plain table")
+        assert(type(limits.pending_commands) == "number" and limits.pending_commands == 2, "limits did not say the inbox holds two pending commands")
+        local count = 0
+        for key in limits do assert(key == "pending_commands", key); count += 1 end
+        assert(count == 1, "limits says more than it was asked to")
+        limits.pending_commands = 9
+        assert(P.limits().pending_commands == 2, "a plugin changed what limits returns")
+        assert(not pcall(P.limits, 1) and not pcall(P.limits, {}), "limits takes no arguments")
+        -- What it says is true of submit: the next sample's command queues behind a pending one.
+        local h = assert(P.create({mass = 12, inertia = v(2, 3, 4), position = v(0, 2, 0), rotation = {0, 0, 0, 1},
+            capsules = {{a = v(0, 0, 0), b = v(0, .5, 0), radius = .1}}}))
+        local first = assert(P.read(h))
+        assert(first.pending_commands == nil and first.limits == nil, "read's sample grew a field")
+        local refusal = "body command invalid, repeated, stopped, pending or receipt ring full"
+        local _, _, first_id = assert(P.submit(h, first.epoch, {}))
+        local second_id, second_serial, stage = nil, nil, 0
+        -- A refused command comes back as false and the game's own words, with no sequence.
+        local function refused(epoch, why)
+            local results = table.pack(P.submit(h, epoch, {}))
+            assert(results.n == 2 and results[1] == false and results[2] == refusal, why .. ": " .. tostring(results[2]))
+        end
+        -- Read by its sequence, a command's receipt is its own; with no sequence it is the oldest.
+        local function both_queued()
+            local own = assert(P.receipt(h, second_id))
+            assert(own.sequence == second_id and own.outcome == "queued" and own.requested_serial == second_serial and
+                own.produced_serial == "0" and own.successor == nil and not own.force_attempted and not own.torque_attempted,
+                "receipt(h, sequence) is not the second command's own queued receipt")
+            local oldest = assert(P.receipt(h))
+            assert(oldest.sequence == first_id and oldest.outcome == "queued" and oldest.requested_serial == first.serial,
+                "receipt(h) is not the oldest command's receipt")
+            local same = assert(P.receipt(h, first_id))
+            assert(same.sequence == first_id and same.outcome == "queued", "receipt(h, sequence) lost the first command's receipt")
+        end
+        reskate.on("tick", function()
+            local sample = assert(P.read(h))
+            if sample.serial == first.serial then return end
+            stage += 1
+            if stage == 1 then
+                -- The clock reads the step after the first command's epoch and no call has taken it.
+                assert(assert(P.receipt(h)).outcome == "queued", "this case needs the first command still pending")
+                local held = 1
+                local ok, why, id = P.submit(h, sample.epoch, {})
+                if ok then held += 1 end
+                assert(held == P.limits().pending_commands, "the inbox held " .. held .. " pending commands")
+                assert(why == nil and tonumber(id) == tonumber(first_id) + 1, "the second command did not get the next sequence")
+                second_id, second_serial = id, sample.serial
+                both_queued()
+                refused(sample.epoch, "a second command for one epoch was not refused in the game's words")
+                both_queued()
+                reskate.log("physics limits read")
+            elseif stage == 2 then
+                -- The clock moved on again with both still pending: this sample's command would be a third.
+                assert(sample.serial ~= second_serial, "this case needs a third step")
+                refused(sample.epoch, "a third pending command was not refused in the game's words")
+                both_queued()
+                reskate.log("physics limits third refused")
+            elseif stage == 3 then
+                -- A call has read this step: the first command's step was missed, the second was applied.
+                local expired, applied = assert(P.receipt(h)), assert(P.receipt(h, second_id))
+                assert(expired.sequence == first_id and expired.outcome == "expired" and expired.produced_serial == "0",
+                    "the first command did not expire on its own: " .. expired.outcome)
+                assert(applied.sequence == second_id and applied.outcome == "applied" and applied.produced_serial == sample.serial,
+                    "the second command was not applied in the step after its epoch: " .. applied.outcome)
+                -- Neither refusal spent a sequence: the next command accepted is numbered after the second.
+                local ok, why, id = P.submit(h, sample.epoch, {})
+                assert(ok and why == nil and tonumber(id) == tonumber(second_id) + 1, "a refused command spent a sequence")
+                reskate.log("physics limits sequence kept")
+            end
+        end)
+    )", R"("world.physics")"), script("physics-limits-denied", R"(
+        local P = reskate.world.physics
+        local ok, why = pcall(P.limits)
+        assert(not ok and string.find(why, "world.physics", 1, true), tostring(why))
+        for name, value in P do assert(type(value) == "function", name .. " is a value a plugin can read without the permission") end
+        reskate.log("physics limits denied")
+    )")});
+    running(host, "physics-limits", environment);
+    running(host, "physics-limits-denied", environment);
+    // The half-rate order: the clock moves on and the tick comes before any synchronizer call.
+    environment.fake.body_clock_step();
+    ticks(host, environment, 1);
+    running(host, "physics-limits", environment);
+    check(environment.logged("physics limits read") && environment.logged("physics limits denied"), environment.all());
+    check(environment.fake.body_creates == 1 && environment.fake.body_submissions == 2, "the inbox did not hold what limits said");
+    // Another clock edge with both commands still pending: the tick's command would be a third.
+    environment.fake.body_clock_step();
+    ticks(host, environment, 1);
+    running(host, "physics-limits", environment);
+    check(environment.logged("physics limits third refused"), environment.all());
+    check(environment.fake.body_submissions == 2 && environment.fake.body_command_sequence == 2 && environment.fake.body_submit_entries == 4 &&
+        environment.fake.owned.at(1).mailbox.count == 2, "a refused command reached the inbox or spent a sequence");
+    // A synchronizer call reads that step: it is the second command's, and the first's has gone.
+    check(environment.fake.body_synchronizer_call() == 1, "the second command was not taken in the step after its epoch");
+    ticks(host, environment, 1);
+    running(host, "physics-limits", environment);
+    check(environment.logged("physics limits sequence kept") && environment.fake.body_command_sequence == 3, environment.all());
+    TestEnvironment server_environment;
+    Host server(server_environment, Side::server);
+    server.apply({package("server-limits", {{manifest_file, manifest(R"("world.physics")", "server")}, {"plugin/main.lua", R"(
+        local ok, why = pcall(reskate.world.physics.limits)
+        assert(not ok and string.find(why, "client phase only"), tostring(why))
+    )"}})});
+    running(server, "server-limits", server_environment);
+}
+
+// create(definition, {reuse = true}) through the binding: it forwards this VM's own instance and
+// the flag, parses its options strictly, counts one reuse request a tick, and returns the
+// origin and miss the game reports. Which parked body qualifies is the service's rule.
+void plugins_reuse_their_own_parked_bodies() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    const auto reuser = [](const std::string& id) {
+        return script(id, R"(
+            local P, v = reskate.world.physics, vector.create
+            local d = {mass = 12, inertia = v(2, 3, 4), position = v(0, 2, 0), rotation = {0, 0, 0, 1}, capsules = {{a = v(0, 0, 0), b = v(0, .5, 0), radius = .1}}}
+            assert(select("#", P.create(d)) == 1, "plain create grew a return value")
+            local body, why, origin, miss = P.create(d, {reuse = true})
+            assert(type(body) == "userdata" and getmetatable(body) == "locked" and why == nil and origin == "reused" and miss == nil,
+                "reuse did not return body, nil, origin")
+            assert(P.read(body), "a reused body is not this VM's body")
+            local again, refused = P.create(d, {reuse = true})
+            assert(again == nil and refused == "asked to reuse a native body more than once in one tick", tostring(refused))
+            local plain, none, allocated, extra = P.create(d, {reuse = false})
+            assert(type(plain) == "userdata" and none == nil and allocated == "allocated" and extra == nil, "reuse = false")
+            for _, options in {{reuse = 1}, {reuse = "true"}, {bogus = true}, {reuse = true, slot = 1}, {reuse = true, owner = 1}} do
+                assert(not pcall(P.create, d, options), "malformed options were accepted")
+            end
+            assert(not pcall(P.create, d, true), "options that are not a table were accepted")
+            local ticks = 0
+            reskate.on("tick", function()
+                ticks += 1
+                if ticks == 1 then
+                    local b, w, o, m = P.create(d, {reuse = true})
+                    assert(type(b) == "userdata" and w == nil and o == "allocated" and m == "definition_differs", tostring(o) .. " " .. tostring(m))
+                elseif ticks == 2 then
+                    local b, w, o = P.create(d, {reuse = true})
+                    assert(b == nil and w == "body_reuse_pending" and o == nil, tostring(w))
+                    -- A refused reuse still uses this tick's one request: the retry waits a tick.
+                    local again, refused = P.create(d, {reuse = true})
+                    assert(again == nil and refused == "asked to reuse a native body more than once in one tick", tostring(refused))
+                    reskate.log("reuse options answered")
+                end
+            end)
+        )", R"("world.physics", "world.physics.reuse")");
+    };
+    auto& fake = environment.fake;
+    const auto by_owner = [&](std::size_t from) {
+        std::map<std::uint64_t, std::pair<unsigned, unsigned>> owners; // reuse = true, reuse = false
+        for (std::size_t i = from; i < fake.body_reuse_requests.size(); ++i) {
+            const auto& [owner, reuse] = fake.body_reuse_requests[i];
+            ++(reuse ? owners[owner].first : owners[owner].second);
+        }
+        return owners;
+    };
+    host.apply({reuser("reuse-a"), reuser("reuse-b")});
+    running(host, "reuse-a", environment);
+    running(host, "reuse-b", environment);
+    // Each: one reuse, the refused second one never forwarded, and reuse = false.
+    auto owners = by_owner(0);
+    check(fake.body_reuse_requests.size() == 4 && owners.size() == 2, "the quota or the options did not reach the game as asked");
+    for (const auto& [owner, counts] : owners)
+        check(owner && counts.first == 1 && counts.second == 1, "a plugin's own instance or reuse flag was not forwarded");
+    fake.test_reuse_report = {owned_body::Origin::allocated, owned_body::ReuseMiss::definition_differs};
+    ticks(host, environment, 1);
+    running(host, "reuse-a", environment);
+    running(host, "reuse-b", environment);
+    check(fake.body_reuse_requests.size() == 6 && by_owner(4) == decltype(owners){{owners.begin()->first, {1, 0}}, {std::next(owners.begin())->first, {1, 0}}},
+        "a new tick did not allow one more reuse request for each plugin");
+    fake.test_reuse_refusal = "body_reuse_pending";
+    const auto refused_from = fake.body_reuse_requests.size();
+    ticks(host, environment, 1);
+    running(host, "reuse-a", environment);
+    running(host, "reuse-b", environment);
+    check(environment.logged("reuse options answered"), environment.all());
+    check(fake.body_reuse_requests.size() == refused_from + 2 &&
+        by_owner(refused_from) == decltype(owners){{owners.begin()->first, {1, 0}}, {std::next(owners.begin())->first, {1, 0}}},
+        "a refused reuse did not use up its tick's one request for each plugin");
+    // A reloaded VM is a new instance, so it cannot name the old one's parked bodies.
+    fake.test_reuse_refusal.clear();
+    fake.test_reuse_report = {owned_body::Origin::reused, owned_body::ReuseMiss::none};
+    const auto before = fake.body_reuse_requests.size();
+    host.apply({});
+    // The fake's handles name at most eight slots; the reloaded VM's bodies start afresh.
+    fake.owned.clear();
+    fake.body_creates = 0;
+    host.apply({reuser("reuse-a")});
+    running(host, "reuse-a", environment);
+    const auto reloaded = by_owner(before);
+    check(reloaded.size() == 1 && !owners.contains(reloaded.begin()->first), "a reloaded VM forwarded an old instance as the owner");
+}
+
 void native_body_permission_and_client_boundary_are_enforced() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -1974,20 +3066,43 @@ void native_body_permission_and_client_boundary_are_enforced() {
             local ok, why = pcall(P[name], {})
             assert(not ok and string.find(why, "world.physics"), name)
         end
+        local ok, why = pcall(P.create, {}, {reuse = true})
+        assert(not ok and string.find(why, "world.physics"), "create with options")
     )")});
     running(host, "no-body-permission", environment);
     check(environment.fake.body_creates == 0 && environment.fake.body_submissions == 0, "missing permission reached Game");
+    // world.physics alone allocates but cannot ask to reuse: that needs world.physics.reuse.
+    TestEnvironment reuse_environment;
+    Host reuse_host(reuse_environment, Side::client);
+    reuse_host.apply({script("no-reuse-permission", R"(
+        local P, v = reskate.world.physics, vector.create
+        local d = {mass = 12, inertia = v(2, 3, 4), position = v(0, 2, 0), rotation = {0, 0, 0, 1}, capsules = {{a = v(0, 0, 0), b = v(0, .5, 0), radius = .1}}}
+        local ok, why = pcall(P.create, d, {reuse = true})
+        assert(not ok and string.find(why, "world.physics.reuse", 1, true), tostring(why))
+        assert(type(P.create(d)) == "userdata", "plain create needs only world.physics")
+        assert(select("#", P.create(d, nil)) == 1, "a nil options argument changed plain create")
+        local body, none, origin = P.create(d, {reuse = false})
+        assert(type(body) == "userdata" and none == nil and origin == "allocated", "reuse = false needs only world.physics")
+        assert(select("#", P.create(d, {})) == 3, "empty options did not return the origin")
+        reskate.log("reuse needs its own permission")
+    )", R"("world.physics")")});
+    running(reuse_host, "no-reuse-permission", reuse_environment);
+    const auto& asked = reuse_environment.fake.body_reuse_requests;
+    check(reuse_environment.logged("reuse needs its own permission") && reuse_environment.fake.body_creates == 4 && asked.size() == 2 &&
+        !asked[0].second && !asked[1].second, "a plugin without world.physics.reuse reached the game with a reuse request");
     TestEnvironment server_environment;
     Host server(server_environment, Side::server);
-    auto server_plugin = package("server-body", {{manifest_file, manifest(R"("world.physics","world.raycast")", "server")}, {"plugin/main.lua", R"(
+    auto server_plugin = package("server-body", {{manifest_file, manifest(R"("world.physics","world.raycast","world.physics.reuse")", "server")}, {"plugin/main.lua", R"(
         local ok, why = pcall(reskate.world.physics.create, {})
+        assert(not ok and string.find(why, "client phase only"))
+        ok, why = pcall(reskate.world.physics.create, {}, {reuse = true})
         assert(not ok and string.find(why, "client phase only"))
         ok, why = pcall(reskate.world.physics.probe_batch, {}, {}, {})
         assert(not ok and string.find(why, "client phase only"))
     )"}});
     server.apply({server_plugin});
     running(server, "server-body", server_environment);
-    check(server_environment.fake.body_creates == 0, "server reached native body creation");
+    check(server_environment.fake.body_creates == 0 && server_environment.fake.body_reuse_requests.empty(), "server reached native body creation");
 }
 
 std::string batch_main(std::string body) {
@@ -2454,6 +3569,272 @@ void owned_body_batches_share_actual_and_logical_query_limits() {
     running(host, "batch-budget", environment);
 }
 
+void physics_claims_are_bounded_and_exclusive() {
+    ObjectPhysicsClaims claims;
+    check(!claims.claim("a", 0).empty(), "Zero is not a layout ID");
+    check(!claims.claim("", 1).empty(), "A claim needs an owner");
+    for (std::uint64_t id = 1; id <= 32; ++id) check(claims.claim("a", id).empty(), "A plugin can claim 32 objects");
+    check(claims.claim("a", 1).empty(), "An owner may update its existing claim at the limit");
+    check(!claims.claim("b", 1).empty() && claims.owns("a", 1), "Another plugin cannot steal a physics claim");
+    check(!claims.claim("a", 33).empty(), "A plugin cannot claim 33 objects");
+    for (std::uint64_t id = 33; id <= 128; ++id)
+        check(claims.claim(std::to_string((id - 1) / 32), id).empty(), "Other plugins share the bounded global pool");
+    check(!claims.claim("fifth", 129).empty(), "The process limit is 128 objects");
+    claims.erase(1);
+    check(claims.claim("fifth", 129).empty(), "Releasing a claim frees capacity");
+    claims.clear();
+    check(!claims.owns("a", 2), "World reset clears claims");
+    check(!valid_object_velocity({46, 0, 0}) && !valid_object_velocity({32, 32, 0}), "Velocity bounds apply to magnitude");
+    check(!valid_object_rotation({0, 0, 0, 0}) && valid_object_rotation({0, 0, 0, 1}), "Rotation must be a unit quaternion");
+}
+
+void marker_consumers_do_not_replay_or_steal_operations() {
+    MarkerJournal journal;
+    journal.push(1, true);
+    check(journal.poll("a", 1)->events.empty(), "A new subscriber ignores prior operations");
+    check(journal.poll("b", 1)->events.empty(), "Subscribers start independently");
+    journal.push(2, true); journal.push(1, false);
+    check(journal.poll("a", 1)->events == std::vector<std::string>{"returned"}, "Only the local owner's marker is exposed");
+    check(journal.poll("b", 1)->events == std::vector<std::string>{"returned"}, "One subscriber does not drain another's events");
+    check(journal.poll("a", 1)->events.empty(), "An operation is consumed once");
+    for (unsigned i = 0; i < 33; ++i) journal.push(1, true);
+    const auto overflow = journal.poll("a", 1);
+    check(overflow->overflow && overflow->events.size() == 32, "Slow consumers get bounded history and an overflow notice");
+    journal.reset();
+    check(journal.poll("b", 1)->events.empty(), "Level reset drops pending operations");
+    journal.push(1, false); journal.release("a");
+    check(journal.poll("a", 1)->events.empty(), "Reload does not replay operations from the prior instance");
+    for (unsigned i = 0; i < 126; ++i) check(journal.poll(std::to_string(i), 1).has_value(), "Consumer slots are bounded");
+    check(!journal.poll("too-many", 1), "A process has at most 128 consumers");
+    journal.release("a");
+    check(journal.poll("replacement", 1).has_value(), "Unload frees a consumer slot");
+}
+
+void plugins_control_only_claimed_object_physics() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    environment.fake.marker_feed["physics"] = {{"saved", "returned"}, false};
+    host.apply({script("physics", R"(
+        assert(reskate.objects.physics("42", {mass=25, dynamic=true}))
+        assert(reskate.objects.velocity("42", vector.create(3,0,4)))
+        local motion = reskate.objects.motion("42")
+        assert(motion.dynamic and motion.velocity.x == 3 and motion.rotation[4] == 1)
+        assert(reskate.objects.pose("42", vector.create(2,3,4), {0,0,0,1}))
+        assert(reskate.objects.motion("42").position.y == 3)
+        for _, id in ipairs({"0", "-1", "42tail", "42\0tail", "18446744073709551616"}) do
+            assert(not pcall(reskate.objects.physics, id, {}))
+        end
+        assert(not pcall(reskate.objects.physics, 42, {}))
+        assert(not pcall(reskate.objects.physics, "42", {mass=0/0}))
+        assert(not pcall(reskate.objects.physics, "42", {mass=math.huge}))
+        assert(not pcall(reskate.objects.physics, "42", {mass=0}))
+        assert(not pcall(reskate.objects.physics, "42", {mass=20001}))
+        assert(not pcall(reskate.objects.physics, "42", {mass=.09}))
+        assert(not pcall(reskate.objects.physics, "42", {surface=1}))
+        assert(not pcall(reskate.objects.physics, "42", {mass="25"}))
+        assert(not pcall(reskate.objects.physics, "42", {dynamic=1}))
+        assert(not pcall(reskate.objects.velocity, "42", vector.create(32,32,0)))
+        assert(not pcall(reskate.objects.velocity, "42", vector.create(0/0,0,0)))
+        assert(not pcall(reskate.objects.pose, "42", vector.create(0,0,0), {0,0,0,0}))
+        assert(not pcall(reskate.objects.pose, "42", vector.create(0,0,0), {0,0,0,"1"}))
+        assert(not reskate.objects.physics("99", {}))
+        local events, overflow = reskate.marker.events()
+        assert(#events == 2 and events[1] == "saved" and events[2] == "returned" and not overflow)
+        assert(#reskate.marker.events() == 0)
+    )", R"("objects.physics", "marker.read")")});
+    running(host, "physics", environment);
+    check(environment.fake.object_physics_now.at(42).mass == 25, "Typed physics options reach the game");
+    host.apply({script("sneaky", R"(
+        assert(not pcall(reskate.objects.physics, "42", {}))
+        assert(not pcall(reskate.objects.physics, "42", nil))
+        assert(not pcall(reskate.objects.velocity, "42", vector.create(1,0,0)))
+        assert(not pcall(reskate.objects.pose, "42", vector.create(0,0,0), {0,0,0,1}))
+        assert(not pcall(reskate.objects.motion, "42"))
+        assert(not pcall(reskate.marker.events))
+        assert(not pcall(reskate.skater.movement))
+        assert(not pcall(reskate.objects.contact, vector.create(0,0,0), vector.create(1,0,0)))
+    )")});
+    running(host, "sneaky", environment);
+    check(environment.fake.object_physics_now.empty(), "Stopping a plugin releases its physics claims");
+    Game absent;
+    check(absent.object_physics("p", 42, ObjectPhysics{}) == unavailable && !absent.marker_events("p"), "No native provider means unavailable");
+    Host server(environment, Side::server);
+    server.apply({package("server-physics", {{manifest_file, manifest(R"("objects.physics", "marker.read")", "server")},
+        {"plugin/main.lua", R"(
+            assert(not pcall(reskate.objects.physics, "42", {}))
+            assert(not pcall(reskate.objects.motion, "42"))
+            assert(not pcall(reskate.objects.pose, "42", vector.create(0,0,0), {0,0,0,1}))
+            assert(not pcall(reskate.objects.velocity, "42", vector.create(0,0,0)))
+            assert(not pcall(reskate.marker.events))
+        )"}})});
+    running(server, "server-physics", environment);
+}
+
+void moving_edges_keep_their_authored_identity() {
+    namespace geometry = dingosdk::placement_geometry;
+    geometry::Edge edge;
+    edge.from = {1, 0, 0, 7}; edge.to = {2, 0, 0, 8};
+    edge.normal_a = {0, 1, 0, 9}; edge.normal_b = {0, 0, 1, 10};
+    edge.identity = {123, 456}; edge.details = {7, 8, 9, 10}; edge.flags = {3, 4, 5, 6};
+    const auto rotated = geometry::transform(edge, {0, 0, .70710678f, .70710678f}, {3, 4, 5});
+    check(geometry::distance2(geometry::xyz(rotated.from), {3, 5, 5}) < .00001f, "Moving edges follow rotation and translation");
+    check(rotated.identity == edge.identity && rotated.details == edge.details && rotated.flags == edge.flags, "Moving edges preserve native chain/shape metadata");
+    check(rotated.from[3] == 7 && rotated.normal_a[3] == 9, "Opaque metadata lanes are not transformed");
+    check(geometry::overlaps(rotated, {3, 5, 5}, {.1f, .1f, .1f}) && !geometry::overlaps(rotated, {0, 0, 0}, {.1f, .1f, .1f}), "Restored edges obey query bounds");
+    const auto restored = geometry::transform(rotated, {0, 0, -.70710678f, .70710678f}, {-4, 3, -5});
+    check(geometry::distance2(geometry::xyz(restored.from), geometry::xyz(edge.from)) < .00001f, "Local edge snapshots round-trip through moving transforms");
+}
+
+void object_contact_queries_are_owned_and_budgeted() {
+    TestEnvironment environment;
+    environment.fake.contact_now = ObjectContact{42, {0,0,1}};
+    environment.fake.movement_now = SkaterMovement{};
+    environment.fake.movement_now->focused = true;
+    environment.fake.movement_now->stick = {0, 0, 1};
+    Host host(environment, Side::client);
+    host.apply({script("queries", R"(
+        assert(reskate.objects.physics("42", {mass=.3,surface=true}))
+        assert(reskate.objects.motion("42").surface)
+        local movement=reskate.skater.movement()
+        assert(movement.focused and movement.walking_velocity and movement.stick.z==1 and movement.device==0)
+        assert(not pcall(reskate.objects.contact,vector.create(0,0,0),vector.create(11,0,0)))
+        assert(not pcall(reskate.objects.contact,vector.create(0/0,0,0),vector.create(1,0,0)))
+        for i=1,64 do
+            local hit=reskate.objects.contact(vector.create(0,0,0),vector.create(0,0,1))
+            assert(hit.id=="42" and hit.position.z==1)
+        end
+        assert(not pcall(reskate.objects.contact,vector.create(0,0,0),vector.create(0,0,1)))
+        reskate.on("tick",function()
+            assert(reskate.objects.contact(vector.create(0,0,0),vector.create(0,0,1)))
+        end)
+    )", R"("objects.physics","skater.read","input")"),
+    script("outsider", R"(
+        reskate.on("tick",function()
+        assert(not reskate.objects.physics("42",{}))
+        assert(not reskate.objects.physics("42",nil))
+        assert(reskate.objects.motion("42")==nil)
+        assert(reskate.objects.contact(vector.create(0,0,0),vector.create(0,0,1))==nil)
+        assert(not pcall(reskate.skater.movement))
+        end)
+    )", R"("objects.physics")"),
+    script("reader", R"(
+        -- skater.read alone: the movement, without the stick, controller or focus ("input").
+        local movement=assert(reskate.skater.movement())
+        assert(movement.velocity and movement.walking_velocity and movement.on_foot==false)
+        assert(movement.stick==nil and movement.device==nil and movement.focused==nil)
+    )", R"("skater.read")")});
+    ticks(host,environment,2);
+    running(host,"queries",environment);running(host,"outsider",environment);running(host,"reader",environment);
+}
+
+void ui_value_reservations_enforce_limits_and_collisions() {
+    ui_values::Reservations registry;
+    ui_values::Values first, rest;
+    for (int i = 0; i < 20; ++i) first.emplace("v" + std::to_string(i), static_cast<float>(i));
+    for (int i = 20; i < 32; ++i) rest.emplace("v" + std::to_string(i), static_cast<float>(i));
+    check(registry.reserve("quota", first).empty() && registry.reserve("quota", rest).empty(),
+          "Different partial calls merge into 32 lifetime reservations");
+    check(registry.records().size() == 32, "The quota counts the union, not the last batch");
+    check(registry.reserve("quota", {{"v0", 200.f}}).empty() && registry.records().size() == 32,
+          "Re-publishing an existing name does not consume quota");
+    check(registry.reserve("quota", {{"v32", 1.f}}) == "UI value limit reached",
+          "The 33rd lifetime name is refused");
+    const auto before = registry.records().size();
+    check(registry.reserve("new", {{"good", 1.f}, {"bad", std::numeric_limits<float>::infinity()}}) == "invalid UI value" &&
+          registry.records().size() == before, "Invalid batches are rejected without partial reservation");
+    check(ui_values::symbol("layout", "sHaG9mdHCM") == ui_values::symbol("layout", "yX391OQUvL"),
+          "Same-batch collision fixture hashes match");
+    check(registry.reserve("layout", {{"sHaG9mdHCM", 1.f}, {"yX391OQUvL", 2.f}}) ==
+              "UI symbol collision or reserved symbol", "Same-batch hash collisions fail closed");
+    // Known collision across distinct plugin namespaces, not merely within one batch.
+    check(ui_values::symbol("alpha", "enfwbtm118vb") == ui_values::symbol("bravo", "aixvpnvhxvhq"),
+          "The cross-plugin collision fixture is real");
+    check(registry.reserve("alpha", {{"enfwbtm118vb", 1.f}}).empty(), "First claimant reserves a symbol");
+    check(registry.reserve("bravo", {{"aixvpnvhxvhq", 2.f}}) == "UI symbol collision",
+          "A different plugin cannot claim the same symbol");
+    check(registry.records().size() == before + 1, "Collisions do not leak reservations");
+
+    ui_values::Reservations process;
+    for (int plugin = 0; plugin < 8; ++plugin) {
+        ui_values::Values batch;
+        for (int name = 0; name < 32; ++name) batch.emplace("v" + std::to_string(name), static_cast<float>(name));
+        check(process.reserve("process" + std::to_string(plugin), batch).empty(), "Eight plugins fill the process quota");
+    }
+    check(process.records().size() == ui_values::maximum_process_values, "Exactly 256 names were reserved");
+    check(process.reserve("ninth", {{"one", 1.f}}) == "UI value limit reached" &&
+          process.records().size() == ui_values::maximum_process_values, "257th name is refused atomically");
+
+    const auto id = ui_values::symbol("quota", "v0");
+    check(!registry.unchanged("quota", {{"v0", 0.f}}, 0x1234), "A reservation alone is not published");
+    registry.mark_published(id, 0x1234, 0x5678, 0.f);
+    check(registry.unchanged("quota", {{"v0", 0.f}}, 0x1234), "Identical value in the same manager is a no-op");
+    check(!registry.unchanged("quota", {{"v0", 1.f}}, 0x1234), "A changed float must publish");
+    check(!registry.unchanged("quota", {{"v0", 0.f}}, 0x2222), "A new manager must re-register");
+    check(!registry.unchanged("quota", {{"v0", 0.f}, {"v1", 1.f}}, 0x1234),
+          "An unregistered name forces publication");
+}
+
+void plugins_publish_only_their_own_ui_values() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("layout", R"(
+        assert(type(reskate.ui.symbol("left")) == "number")
+        assert(reskate.ui.symbol("left") ~= reskate.ui.symbol("top"))
+        assert(reskate.ui.values({left = 100, top = 165, width = 620}))
+        assert(reskate.ui.values({width = 625}))
+        assert(not pcall(reskate.ui.values, {width = 0/0}))
+        assert(not pcall(reskate.ui.values, {width = math.huge}))
+        assert(not pcall(reskate.ui.values, {width = 100001}))
+        assert(not pcall(reskate.ui.values, {width = "620"}))
+        assert(not pcall(reskate.ui.values, {[1] = 2}))
+        assert(not pcall(reskate.ui.values, {["other.left"] = 2}))
+        assert(not pcall(reskate.ui.values, {["left\0tail"] = 2}))
+        assert(not pcall(reskate.ui.symbol, ""))
+        assert(not pcall(reskate.ui.symbol, "../stock"))
+        local many = {}
+        for i = 1, 33 do many["v" .. i] = i end
+        assert(not pcall(reskate.ui.values, many))
+        local ok, why = reskate.ui.values({sHaG9mdHCM = 1, yX391OQUvL = 2})
+        assert(not ok and why == "UI symbol collision or reserved symbol")
+    )", R"("ui.models")")});
+    running(host, "layout", environment);
+    check(environment.fake.ui_models.at("layout").at("width") == 625 &&
+          environment.fake.ui_models.at("layout").at("left") == 100 &&
+          environment.fake.ui_models.at("layout").at("top") == 165,
+          "Partial UI updates merge instead of replacing prior fields");
+    check(ui_values::symbol("layout", "left") != ui_values::symbol("other", "left"), "UI values are namespaced by plugin");
+    environment.fake.ui_error = "unavailable here";
+    host.apply({script("notready", R"(
+        local ok, why = reskate.ui.values({width = 620})
+        assert(not ok and why == "unavailable here")
+    )", R"("ui.models")")});
+    running(host, "notready", environment);
+    host.apply({script("sneaky", R"(
+        assert(not pcall(reskate.ui.values, {left = 1}))
+        assert(not pcall(reskate.ui.symbol, "left"))
+    )")});
+    running(host, "sneaky", environment);
+    check(!environment.fake.ui_models.contains("sneaky"), "No permission means no UI model write");
+    // A listen host has a real game provider, so refusing server copies must
+    // happen at the API layer, not rely on Game's default provider.
+    TestEnvironment server_environment;
+    Host server(server_environment, Side::server, {}, "@server");
+    server.apply({package("server-layout", {
+        {manifest_file, manifest(R"("ui.models")", "both")},
+        {"plugin/main.lua", R"(
+            local ok, why = reskate.ui.values({left = 8})
+            assert(not ok and why == "ui.models is client-only")
+            assert(not pcall(reskate.ui.symbol, "left"))
+        )"}
+    })});
+    running(server, "server-layout", server_environment);
+    check(server_environment.fake.ui_models.empty() && server_environment.fake.ui_reservations.records().empty(),
+          "Listen-server copies never reserve or publish native UI values");
+    Game absent;
+    check(absent.publish_ui_values("layout", {{"left", 1.f}}) == unavailable,
+          "Dedicated-server Game provider is unavailable");
+}
+
 void a_plugin_loads_ticks_runs_its_commands_and_unloads() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -2492,6 +3873,195 @@ void a_plugin_loads_ticks_runs_its_commands_and_unloads() {
     check(!host.run_console("hello there"), "with its command");
 }
 
+// Another player's outfit read, and items hidden on everyone or on one player: the calls, their
+// checks and both permissions; and the list the session reads, with each plugin's going when it does.
+void plugins_read_and_hide_other_players_items() {
+    namespace feed = dingosdk::plugin_feed;
+    feed::hide_items("a", {{"own_skull_mask"}, {{7, {"own_nolan_tee"}}}});
+    const auto before = feed::hidden_items_revision();
+    feed::hide_items("b", {{"own_hat"}, {}});
+    check(feed::hidden_items_revision() != before, "A plugin's new list changes the revision, so outfits are put on again");
+    const auto same = feed::hidden_items_revision();
+    feed::hide_items("b", {{"own_hat"}, {}});
+    check(feed::hidden_items_revision() == same, "The same list again changes nothing: no player is dressed again for it");
+    check(feed::item_hidden(7, "own_skull_mask") && feed::item_hidden(9, "own_skull_mask") && feed::item_hidden(7, "own_nolan_tee") &&
+              !feed::item_hidden(9, "own_nolan_tee") && feed::item_hidden(9, "own_hat"),
+          "An item hidden on everyone, one hidden on one player only, and every plugin's list together");
+    feed::release_hidden_items("a");
+    check(!feed::item_hidden(7, "own_skull_mask") && feed::item_hidden(7, "own_hat"), "A plugin's list goes when it does");
+    feed::hide_items("b", {});
+    check(!feed::item_hidden(7, "own_hat"), "Empty lists take a plugin's away");
+
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    environment.session_now = {true, false, {{1, "Me", true, true}, {7, "Ann", false, false}, {8, "Bob", false, false}}};
+    game.outfits[7] = {{"Own_Nolan_Tee", "Own_Skull_Mask"}, {"Own_Deck_X"}};
+    game.outfits[1] = {{"Own_Mine"}, {}};
+    Host host(environment, Side::client);
+    host.apply({script("filter", R"(
+      reskate.console.command("go", "x", function()
+        local ann = reskate.session.outfit("7")
+        assert(ann and ann.skater[1] == "Own_Nolan_Tee" and ann.skater[2] == "Own_Skull_Mask" and ann.board[1] == "Own_Deck_X")
+        assert(reskate.session.outfit({id = "7"}).board[1] == "Own_Deck_X", "a player table works too")
+        assert(reskate.session.outfit("8") == nil, "no outfit yet")
+        assert(reskate.session.outfit("9") == nil, "not in the session")
+        assert(reskate.session.outfit("1") == nil, "not this player's own")
+        assert(not pcall(reskate.session.outfit, "nobody"), "a player")
+        assert(reskate.session.hide_items({items = {"Own_Skull_Mask"}, players = {["7"] = {"Own_Nolan_Tee"}}}))
+        assert(reskate.session.hide_items(nil))
+        assert(not pcall(reskate.session.hide_items, {items = {""}}), "an item has a name")
+        assert(not pcall(reskate.session.hide_items, {items = {12}}), "an item is a name")
+        assert(not pcall(reskate.session.hide_items, {items = "Own_Hat"}), "items is a list")
+        assert(not pcall(reskate.session.hide_items, {players = {[7] = {"Own_Hat"}}}), "players is keyed by ids")
+        assert(not pcall(reskate.session.hide_items, {players = {["x"] = {"Own_Hat"}}}), "an id is a player's")
+        local many = {}
+        for i = 1, 4097 do many[i] = "Own_" .. i end
+        assert(not pcall(reskate.session.hide_items, {items = many}), "at most 4096 names")
+        local crowd = {}
+        for i = 1, 65 do crowd[tostring(100 + i)] = {"Own_Hat"} end
+        assert(not pcall(reskate.session.hide_items, {players = crowd}), "items of at most 64 players")
+        crowd[tostring(101)] = nil
+        assert(reskate.session.hide_items({players = crowd}), "64 players is fine")
+        assert(reskate.session.hide_items({items = {"Own_A"}}))
+        for _ = 1, 20 do reskate.session.hide_items({items = {"Own_C"}}) end
+        local ok, why = reskate.session.hide_items({items = {"Own_B"}})
+        assert(ok == false and why == "asked more than 20 times in a second", why)
+        reskate.log("hid")
+      end)
+      reskate.console.command("again", "x", function()
+        assert(reskate.session.hide_items({items = {"Own_B"}}), "a second later it can change again")
+        reskate.log("again")
+      end)
+    )", R"("console", "session.read", "session.skaters")"), script("reader", R"(
+        local ok, err = pcall(reskate.session.hide_items, {items = {"Own_Hat"}})
+        assert(not ok and err:find("needs the \"session.skaters\" permission"), err)
+        reskate.log("refused hiding")
+    )", R"("session.read")"), script("hider", R"(
+        local ok, err = pcall(reskate.session.outfit, "7")
+        assert(not ok and err:find("needs the \"session.read\" permission"), err)
+        reskate.log("refused reading")
+    )", R"("session.skaters")")});
+    ticks(host, environment, 1); // the session reaches the plugins at a tick
+    host.run_console("go");
+    environment.now += 1000;
+    host.run_console("again");
+    running(host, "filter", environment);
+    running(host, "reader", environment);
+    running(host, "hider", environment);
+    check(environment.logged("[filter] hid") && environment.logged("[filter] again") && environment.logged("[reader] refused hiding") && environment.logged("[hider] refused reading"),
+          "The calls ran\n" + environment.all());
+    check(game.called("hide-items filter Own_Skull_Mask 7:Own_Nolan_Tee") && std::ranges::count(game.calls, std::string("hide-items filter")) == 1,
+          "A list on everyone and on one player, then none\n" + environment.all());
+    check(game.called("hide-items filter Own_A") && game.called("hide-items filter Own_B") &&
+              std::ranges::count(game.calls, std::string("hide-items filter Own_B")) == 1,
+          "A change past the twentieth in a second is refused and reaches nothing; a second later it goes through\n" + environment.all());
+    check(!game.called("hide-items reader") && !game.called("hide-items hider Own_Hat"), "A plugin without the permission hides nothing");
+}
+
+// What this PC shows in place of other players' items it does not have: asked with
+// "outfit.stand_ins", the options checked, and refused without the permission.
+void plugins_choose_stand_ins() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({script("dresser", R"(
+        assert(reskate.outfit.stand_ins({pick = "random", seed = 7}))
+        assert(reskate.outfit.stand_ins({pick = "first", parts = "board", items = {"Own_Truck_Gen_Default_00001"}}))
+        assert(reskate.outfit.stand_ins(nil))
+        assert(not pcall(reskate.outfit.stand_ins, {pick = "sometimes"}), "pick is first or random")
+        assert(not pcall(reskate.outfit.stand_ins, {parts = "hat"}), "parts is both, skater or board")
+        assert(not pcall(reskate.outfit.stand_ins, {seed = -1}), "a seed is 0 or more")
+        assert(not pcall(reskate.outfit.stand_ins, {items = {""}}), "an item has a name")
+        assert(not pcall(reskate.outfit.stand_ins, {items = {12}}), "an item is a name")
+        local rules = {"Own_Costume*", "Own_TopShirt_Gen_Hoodie_00003"}
+        for i = 3, 64 do rules[i] = "*Rule" .. i .. "*" end
+        assert(reskate.outfit.stand_ins({pick = "random", exclude = rules}))
+        rules[65], rules[66] = "*Rule65*", "*Rule66*" -- 65 with a star, beside the plain name
+        local ok, err = pcall(reskate.outfit.stand_ins, {exclude = rules})
+        assert(not ok and tostring(err):find("at most 64 names with"), "at most 64 exclude rules with a star")
+        -- A second on (at most 4 changes a second): plain names go far past 64.
+        reskate.time.after(1100, function()
+            local names = {}
+            for i = 1, 4096 do names[i] = "Own_Item_" .. i end
+            assert(reskate.outfit.stand_ins({pick = "random", exclude = names}), "4096 plain names")
+            names[4097] = "Own_Item_4097"
+            assert(not pcall(reskate.outfit.stand_ins, {exclude = names}), "and no more")
+            reskate.log("many names")
+        end)
+        assert(not pcall(reskate.outfit.stand_ins, {exclude = {"*"}}), "excluding everything is not a name")
+        assert(not pcall(reskate.outfit.stand_ins, {exclude = "Own_Hat"}), "exclude is a list")
+        reskate.log("dressed")
+    )", R"("outfit.stand_ins")"), script("plain", R"(
+        local ok, err = pcall(reskate.outfit.stand_ins, {pick = "random"})
+        assert(not ok and err:find("needs the \"outfit.stand_ins\" permission"), err)
+        reskate.log("refused")
+    )", R"("outfit")")});
+    running(host, "dresser", environment);
+    running(host, "plain", environment);
+    check(environment.logged("[dresser] dressed") && environment.logged("[plain] refused"), "The calls ran\n" + environment.all());
+    check(game.called("stand-ins dresser random 0 7 all") && game.called("stand-ins dresser first 2 0 Own_Truck_Gen_Default_00001") &&
+              game.called("stand-ins dresser default") && game.called("stand-ins dresser exclude Own_Costume*") &&
+              game.called("stand-ins dresser exclude Own_TopShirt_Gen_Hoodie_00003") &&
+              game.called("stand-ins dresser exclude *Rule64*") && !game.called("stand-ins dresser exclude *Rule65*"),
+          "Random from every installed item, the first of a list on the board, and the defaults again\n" + environment.all());
+    check(!game.called("stand-ins plain"), "A plugin without the permission chooses no stand-ins");
+    ticks(host, environment, 80);
+    check(environment.logged("[dresser] many names") && game.called("stand-ins dresser exclude Own_Item_4096") &&
+              !game.called("stand-ins dresser exclude Own_Item_4097"),
+          "4096 plain names may be left out, and no more\n" + environment.all());
+}
+
+// reskate.chat.command: "/name" typed in chat runs the plugin's function with the rest of the line,
+// the list reaches the chat and leaves with the plugin, the chat's own names and another plugin's
+// are refused, and a plugin without "chat.commands" cannot add one.
+void plugins_add_chat_commands() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({script("emoter", R"(
+        reskate.chat.command("emote", "Play an emote", function(text, words)
+            reskate.log("emote [" .. text .. "] " .. #words .. " " .. tostring(words[1]) .. " " .. tostring(words[2]))
+        end, "<name|off>")
+        assert(not pcall(reskate.chat.command, "vote", "x", function() end), "the chat's own")
+        assert(not pcall(reskate.chat.command, "Emote2", "x", function() end), "uppercase")
+        assert(not pcall(reskate.chat.command, "two words", "x", function() end), "one word")
+        assert(not pcall(reskate.chat.command, "x", "x", function() end), "two letters at least")
+        assert(not pcall(reskate.chat.command, "9lives", "x", function() end), "a letter first")
+        assert(not pcall(reskate.chat.command, "emote", "x", function() end), "twice")
+        assert(not pcall(reskate.chat.command, "line", "two\nlines", function() end), "one line of help")
+        assert(not pcall(reskate.chat.command, "nofn", "x", "not a function"), "a function")
+        for i = 1, 7 do reskate.chat.command("c" .. i, "x", function() end) end
+        assert(not pcall(reskate.chat.command, "c8", "x", function() end), "at most 8")
+        reskate.log("commands set")
+    )", R"("chat.commands")"), script("plain", R"(
+        local ok, err = pcall(reskate.chat.command, "dance", "x", function() end)
+        assert(not ok and err:find("needs the \"chat.commands\" permission"), err)
+        reskate.log("plain refused")
+    )", R"("chat.local")"), script("rival", R"(
+        local ok, err = pcall(reskate.chat.command, "emote", "x", function() end)
+        assert(not ok and err:find("emoter"), err)
+        reskate.log("rival refused")
+    )", R"("chat.commands")")});
+    running(host, "emoter", environment);
+    running(host, "plain", environment);
+    running(host, "rival", environment);
+    check(environment.logged("[emoter] commands set") && environment.logged("[plain] plain refused") && environment.logged("[rival] rival refused"),
+          "The calls ran\n" + environment.all());
+    ticks(host, environment, 1);
+    const auto& list = game.chat_command_list;
+    check(list.size() == 8 && std::any_of(list.begin(), list.end(), [](const auto& c) {
+              return c.plugin == "emoter" && c.name == "emote" && c.args == "<name|off>" && c.help == "Play an emote";
+          }),
+          "The chat is given the plugin's commands");
+    game.typed_commands = {{"emote", "floss  now"}, {"dance", "x"}};
+    ticks(host, environment, 1);
+    check(environment.logged("[emoter] emote [floss  now] 2 floss now"), "A typed command runs with the rest of its line\n" + environment.all());
+    check(game.typed_commands.empty(), "and the chat's typed commands are taken");
+    host.switch_off("emoter");
+    ticks(host, environment, 1);
+    check(game.chat_command_list.empty(), "A plugin's chat commands go when it stops");
+}
+
 void a_permission_must_be_declared() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -2525,14 +4095,153 @@ void a_permission_must_be_declared() {
         assert(reskate.strings.hash("ID_MENU_PLAY"):sub(1, 1) == "#", "a hash is computed freely")
         ok, err = pcall(reskate.board.scale, 6, 1.5)
         assert(not ok and err:find("needs the \"board\" permission"), err)
+        ok, err = pcall(reskate.board.mount, {position = vector.create(0, 0, 0)})
+        assert(not ok and err:find("needs the \"board\" permission"), err)
         ok, err = pcall(reskate.input.joysticks)
         assert(not ok and err:find("needs the \"input\" permission"), err)
         ok, err = pcall(reskate.input.joystick, 1)
         assert(not ok and err:find("needs the \"input\" permission"), err)
+        ok, err = pcall(reskate.hud.score_line, {points = 5})
+        assert(not ok and err:find("needs the \"hud.score\" permission"), err)
+        ok, err = pcall(reskate.hud.score_line, nil)
+        assert(not ok and err:find("needs the \"hud.score\" permission"), err)
         reskate.console.print("never")
     )")});
     stopped(host, "bare", "raised an error");
     check(environment.logged("needs the \"console\" permission"), "The error names the permission\n" + environment.all());
+}
+
+// ---- reskate.hud.score_line: a plugin's own line in skate.'s score HUD, display only.
+// "hud" alone does not give it: hud.score is a permission of its own.
+void a_score_line_needs_its_own_permission() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("corner", R"(
+        assert(reskate.hud.corner(false))
+        local ok, err = pcall(reskate.hud.score_line, {points = 5})
+        assert(not ok and err:find("needs the \"hud.score\" permission"), err)
+        reskate.log("hud alone is refused")
+    )", R"("hud")")});
+    running(host, "corner", environment);
+    check(environment.logged("[corner] hud alone is refused") && !environment.fake.called("score_line"),
+          "A plugin with only \"hud\" cannot show a score line\n" + environment.all());
+}
+
+// What a plugin passes is checked before the game sees it: only the keys there are, their types and
+// ranges, and no name the HUD could not show.
+void a_score_line_is_checked_before_the_game_sees_it() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    game.clock = &environment.now;
+    Host host(environment, Side::client);
+    host.apply({script("sample-line", R"(
+        assert(reskate.hud.score_line({tricks = {"First action", "Second action"}, points = 549.9, line = 4200.7, multiplier = 2.4, timer = 0.5}))
+        assert(reskate.hud.score_line({}), "every key has a default")
+        assert(reskate.hud.score_line({line = 937, closed = true}))
+        assert(reskate.hud.score_line({tricks = {"B\195\188r", string.rep("x", 63), "3", "4", "5"}, points = 999999999, multiplier = 99, timer = 0}))
+        local function refused(line, part)
+            local ok, err = pcall(reskate.hud.score_line, line)
+            assert(not ok and err:find(part, 1, true), tostring(err))
+        end
+        refused(5, "takes a table")
+        refused("First action", "takes a table")
+        refused({banner = "Landed"}, "no key \"banner\"")
+        refused({[1] = "First action"}, "a line's keys are")
+        refused({tricks = "First action"}, "tricks is a list")
+        refused({tricks = {a = "First action"}}, "tricks is a list")
+        refused({tricks = {"A", nil, "C"}}, "tricks is a list")
+        refused({tricks = {1}}, "tricks is a list")
+        refused({tricks = {"1", "2", "3", "4", "5", "6"}}, "at most 5 tricks")
+        refused({tricks = {""}}, "1 to 63 bytes")
+        refused({tricks = {string.rep("x", 64)}}, "1 to 63 bytes")
+        refused({tricks = {"First\naction"}}, "no control characters")
+        refused({tricks = {"First\127action"}}, "no control characters")
+        refused({tricks = {"First\255action"}}, "UTF-8")
+        refused({points = 0 / 0}, "points is 0 to 999999999")
+        refused({points = -1}, "points is 0 to 999999999")
+        refused({points = 1e9}, "points is 0 to 999999999")
+        refused({points = math.huge}, "points is 0 to 999999999")
+        refused({points = "5"}, "points is a number")
+        refused({line = -0.5}, "line is 0 to 999999999")
+        refused({multiplier = 0.5}, "multiplier is 1 to 99")
+        refused({multiplier = 100}, "multiplier is 1 to 99")
+        refused({timer = -0.1}, "timer is 0 to 1")
+        refused({timer = 1.1}, "timer is 0 to 1")
+        refused({closed = 1}, "closed is true or false")
+        assert(reskate.hud.score_line(nil))
+        assert(reskate.hud.score_line())
+        reskate.log("checked")
+    )", R"("hud.score")")});
+    running(host, "sample-line", environment);
+    check(environment.logged("[sample-line] checked"), "The plugin's lines were taken or refused as they should be\n" + environment.all());
+    check(game.called("score_line sample-line tricks=First action|Second action points=549 line=4200 x2.40 timer=0.50 closed=0"),
+          "A line reaches the game, its points and total floored");
+    check(game.called("score_line sample-line tricks= points=0 line=0 x1.00 timer=1.00 closed=0"), "and an empty one with every default");
+    check(game.called("score_line sample-line tricks= points=0 line=937 x1.00 timer=1.00 closed=1"), "and a closed one");
+    check(game.called("points=999999999 line=0 x99.00 timer=0.00 closed=0"), "and one at the top of each range");
+    const auto lines = std::count_if(game.calls.begin(), game.calls.end(), [](const auto& c) { return c.starts_with("score_line "); });
+    check(lines == 6 && game.called("score_line sample-line clear"), "No refused line reached the game, and nil clears it");
+}
+
+// A refusal of the game's comes back to the plugin as false and why, and the plugin goes on.
+void a_score_line_refusal_comes_back_to_the_plugin() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    game.clock = &environment.now;
+    game.score_refusal = "never during a throwdown or match";
+    Host host(environment, Side::client);
+    host.apply({script("sample-line", R"(
+        local ok, why = reskate.hud.score_line({tricks = {"First action"}, points = 5})
+        assert(ok == false and why == "never during a throwdown or match", tostring(why))
+        assert(reskate.hud.score_line(nil), "clearing is never refused")
+        reskate.log("told why")
+    )", R"("hud.score")")});
+    running(host, "sample-line", environment);
+    check(environment.logged("[sample-line] told why"), "The refusal reached the plugin\n" + environment.all());
+}
+
+// One plugin's line at a time: another is told whose is up until that one's lease of 500 ms after its
+// last call runs out, or it stops.
+void one_plugins_score_line_shows_at_a_time() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    game.clock = &environment.now;
+    Host host(environment, Side::client);
+    const auto first = script("first", R"(
+        reskate.console.command("first line", "x", function()
+            local ok, why = reskate.hud.score_line({points = 1})
+            reskate.log("first " .. tostring(ok) .. " " .. tostring(why))
+        end)
+    )", R"("hud.score", "console")");
+    host.apply({first, script("second", R"(
+        reskate.console.command("second line", "x", function()
+            local ok, why = reskate.hud.score_line({points = 2})
+            reskate.log("second " .. tostring(ok) .. " " .. tostring(why))
+        end)
+    )", R"("hud.score", "console")")});
+    running(host, "first", environment);
+    running(host, "second", environment);
+    host.run_console("first line");
+    host.run_console("second line");
+    check(environment.logged("[first] first true nil") && environment.logged("[second] second false first shows its line there"),
+          "The second plugin is told whose line is up\n" + environment.all());
+    environment.logs.clear();
+    environment.now += 500;
+    host.run_console("second line");
+    check(environment.logged("[second] second false first shows its line there"), "The first's line holds 500 ms after its last call");
+    environment.logs.clear();
+    environment.now += 1;
+    host.run_console("second line");
+    check(environment.logged("[second] second true nil"), "and then the second may show its own\n" + environment.all());
+    environment.logs.clear();
+    host.run_console("first line");
+    check(environment.logged("[first] first false second shows its line there"), "The second's line now holds");
+    // The second stopping gives its line up at once.
+    environment.logs.clear();
+    host.apply({first});
+    host.run_console("first line");
+    check(std::find(game.released.begin(), game.released.end(), "second") != game.released.end() && environment.logged("[first] first true nil"),
+          "A plugin that stops lets its line go\n" + environment.all());
 }
 
 void command_names_are_checked() {
@@ -2662,21 +4371,161 @@ void the_sandbox_holds() {
     check(environment.logged("sandbox fine"), "Every way out is closed\n" + environment.all());
 }
 
-void a_runaway_plugin_is_stopped_and_the_rest_go_on() {
+// ReSkate's own reading and compiling is not a plugin's running time (Limits::io_ms): modules that
+// take far longer to compile than a call may run still load, the time is let off only up to the
+// allowance, and a plugin that reads a file in a loop is stopped all the same.
+void reskates_own_reading_is_not_a_plugins_time() {
+    // About 1 MB of code (the most a source file may be) in a function that never runs. Measured on
+    // a 32-thread desktop: the two compile for 130 ms idle and 560 ms with every core busy, while the
+    // rest of the load is 1 to 2 ms idle and 3 to 15 ms busy. The limit sits well between the two:
+    // at 5 ms a busy machine (another build running) once stopped the first case.
+    constexpr double limit_ms = 40;
+    std::string big = "local function never()\n";
+    while (big.size() < 1'000'000 - 64) big += "    do local a = {1, 2, 3, x = 'y'} if a.x == 'z' then a[1] = a[2] + a[3] end end\n";
+    big += "end\nreturn {}\n";
+    // The loop after them gives the interrupt its safe points, where it looks at the clock.
+    const std::string main = R"(require("big") require("big2") for i = 1, 1000 do end reskate.log("big loaded"))";
+    const auto modules = [&](const char* id) {
+        return package(id, {{manifest_file, manifest()}, {"plugin/main.lua", main}, {"plugin/big.lua", big}, {"plugin/big2.lua", big}});
+    };
+    {
+        // With a build running on top of that, Windows can still hold the thread past the limit
+        // anywhere in the load (twice in ten runs here). That says nothing about compiles: a load
+        // that counted them would be stopped every time, so it gets a few tries.
+        std::string why;
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            TestEnvironment environment;
+            Limits limits;
+            limits.call_ms = limits.hang_ms = limit_ms;
+            limits.io_ms = 2000; // two compiles on a busy machine may pass the default 250 ms
+            Host host(environment, Side::client, limits);
+            host.apply({modules("big-module")});
+            const auto status = status_of(host, "big-module");
+            if (status.state == "running" && environment.logged("big loaded")) {
+                why.clear();
+                break;
+            }
+            why = status.state + ": " + status.reason + "\n" + environment.all();
+        }
+        check(why.empty(), "A module's compile is not counted against the load's 40 ms, and big-module is " + why);
+    }
+    {
+        TestEnvironment environment;
+        Limits limits;
+        limits.call_ms = limits.hang_ms = limit_ms;
+        limits.io_ms = 0;
+        Host host(environment, Side::client, limits);
+        host.apply({modules("big-module-counted")});
+        stopped(host, "big-module-counted", "ran longer than 40 ms");
+    }
+    {
+        TestEnvironment environment;
+        Limits limits;
+        limits.call_ms = limits.hang_ms = limit_ms;
+        limits.io_ms = 20;
+        Host host(environment, Side::client, limits);
+        host.apply({package("read-loop", {{manifest_file, manifest()}, {"plugin/main.lua", R"(while true do reskate.package.read("plugin/big.lua") end)"},
+                                          {"plugin/big.lua", big}})});
+        stopped(host, "read-loop", "ran longer than 40 ms");
+    }
+}
+
+// A call past call_ms is said, with where the script was, and goes on: one slow call (a hard disk,
+// Windows holding the game's thread) is no reason to stop a plugin. One past hang_ms is stopped,
+// saying where it was, and unload's own share of time still cuts its handlers off.
+// A Steam ID reaches the game exactly: as a string (which Lua also takes for a number, and which
+// went through a number and came out as another player), never as a number that cannot hold it.
+void a_steam_id_reaches_the_game_exactly() {
     TestEnvironment environment;
     Host host(environment, Side::client);
+    host.apply({script("watcher", R"(
+        reskate.session.spectate("76561198000000001")
+        assert(not pcall(reskate.session.spectate, 76561198000000001), "a Steam ID as a number")
+        assert(not pcall(reskate.session.spectate, 1.5), "a whole number")
+        reskate.session.spectate()
+        -- One reading of a player everywhere: digits and nothing after them, a player table, or a
+        -- number while it is exact. "123abc" once passed as player 123.
+        reskate.session.spectate({id = "76561198000000002"})
+        reskate.session.spectate(12345)
+        for _, junk in {"76561198000000001x", "123abc", "", " 1", "+1", {id = "123abc"}, {}, true} do
+            assert(not pcall(reskate.session.spectate, junk), "session.spectate refuses " .. tostring(junk))
+            assert(not pcall(reskate.session.tag, junk, "x"), "session.tag refuses " .. tostring(junk))
+            assert(not pcall(reskate.net.send, junk, "x"), "net.send refuses " .. tostring(junk))
+        end
+        -- "0" is no player, but it stops a Spectate, as the docs say.
+        assert(not pcall(reskate.session.tag, "0", "x") and not pcall(reskate.net.send, "0", "x"), "player 0 is no player")
+        reskate.session.spectate("76561198000000003")
+        reskate.session.spectate("0")
+        assert(not pcall(reskate.objects.move, "42abc", vector.create(0, 0, 0)), "an object's id has nothing after its digits")
+        assert(not pcall(reskate.objects.remove, 42), "and is a string")
+        reskate.log("watched")
+    )", R"("session.read", "session.nametags", "net.session", "world.objects")")});
+    running(host, "watcher", environment);
+    check(environment.logged("watched"), "The plugin ran\n" + environment.all());
+    check(environment.fake.called("spectate 76561198000000001"), "The Steam ID arrives exactly\n" + environment.all());
+    check(environment.fake.called("spectate 0"), "and nothing stops spectating");
+    check(environment.fake.called("spectate 76561198000000002") && environment.fake.called("spectate 12345"),
+          "A player table and an exact number are players too\n" + environment.all());
+    const auto& calls = environment.fake.calls;
+    const auto third = std::find(calls.begin(), calls.end(), "spectate 76561198000000003");
+    check(third != calls.end() && std::find(third, calls.end(), "spectate 0") != calls.end(), "\"0\" stops spectating\n" + environment.all());
+}
+
+void a_slow_call_is_said_and_a_hung_one_stopped() {
+    TestEnvironment environment;
+    Limits limits;
+    limits.call_ms = 5;
+    limits.hang_ms = 300;
+    Host host(environment, Side::client, limits);
+    host.apply({script("slow", R"(
+        local function spin(s) local t = os.clock() while os.clock() - t < s do end end
+        local n = 0
+        reskate.on("tick", function()
+            n += 1
+            if n == 1 then spin(0.03) end
+            if n == 3 then reskate.log("slow went on") end
+        end)
+    )"),
+                script("hung", R"(reskate.on("tick", function() while true do end end))")});
+    running(host, "slow", environment);
+    ticks(host, environment, 3);
+    running(host, "slow", environment);
+    check(environment.logged("[slow] the tick handler took") && environment.logged("over its 5 ms (at plugin/main.lua:") &&
+              environment.logged("ReSkate stops a plugin past 300 ms"),
+          "A slow call is said, with where it was\n" + environment.all());
+    check(environment.logged("slow went on"), "and the plugin goes on\n" + environment.all());
+    stopped(host, "hung", "the tick handler ran longer than 300 ms (at plugin/main.lua:1");
+}
+
+void a_runaway_plugin_is_stopped_and_the_rest_go_on() {
+    TestEnvironment environment;
+    Limits limits;
+    limits.hang_ms = limits.call_ms; // (a_slow_call_is_said_and_a_hung_one_stopped has the two apart)
+    Host host(environment, Side::client, limits);
     const auto start = std::chrono::steady_clock::now();
     host.apply({
         script("bystander", R"(local n = 0 reskate.on("tick", function() n += 1 if n == 30 then reskate.log("bystander ticked 30") end end))"),
         script("loop", "while true do end"),
         script("catches", "while true do pcall(function() while true do end end) end"),
         script("tick_loop", R"(reskate.on("tick", function() while true do end end))"),
-        script("memory", R"(local t = {} while true do t[#t + 1] = string.rep("x", 8000000) end)"),
+        // (100 MB a tick: 512 MB cannot be filled inside one call's 100 ms. Buffers, each its own: Luau keeps one
+        // copy of a string however often it is made, so a table of the same long string holds 100 MB, and was
+        // only ever stopped for the copies it had let go of.)
+        script("memory", R"(local t = {} reskate.on("tick", function() t[#t + 1] = buffer.create(100000000) end))"),
         script("memory_caught", R"(
-            pcall(function() local t = {} while true do t[#t + 1] = string.rep("y", 8000000) end end)
-            reskate.log("survived the memory bomb")
+            local t = {}
+            reskate.on("tick", function()
+                local ok = pcall(function() t[#t + 1] = buffer.create(100000000) end)
+                if not ok then reskate.log("survived the memory bomb") end
+            end)
         )"),
-        script("huge", R"(local s = string.rep("x", 100000000))"),
+        // 250 MB held, and 100 MB made and let go of every tick: never more than 350 MB at once.
+        script("churn", R"(
+            local held = buffer.create(250000000)
+            local last
+            reskate.on("tick", function() last = string.rep("z", 100000000) end)
+        )"),
+        script("huge", R"(local s = string.rep("x", 600000000))"),
         script("buffer", R"(local b = buffer.create(1e9))"),
         script("errors", R"(reskate.on("tick", function() error("boom") end))"),
         script("timers", R"(
@@ -2688,13 +4537,12 @@ void a_runaway_plugin_is_stopped_and_the_rest_go_on() {
         script("coroutines", R"(while true do coroutine.wrap(function() end)() end)"),
         script("slow_unload", R"(reskate.on("unload", function() while true do end end))"),
     });
-    for (const auto* id : {"loop", "catches"}) stopped(host, id, "ran longer than 50 ms");
+    for (const auto* id : {"loop", "catches"}) stopped(host, id, "ran longer than 100 ms");
     stopped(host, "coroutines", ""); // its time or its memory, whichever runs out first
-    for (const auto* id : {"memory", "memory_caught", "huge", "buffer"}) stopped(host, id, "more than 64 MB");
-    check(!environment.logged("survived the memory bomb"), "A memory bomb cannot be caught and carried on from");
+    for (const auto* id : {"huge", "buffer"}) stopped(host, id, "more than 512 MB");
     running(host, "tick_loop", environment);
     ticks(host, environment, 1);
-    stopped(host, "tick_loop", "the tick handler ran longer than 50 ms");
+    stopped(host, "tick_loop", "the tick handler ran longer than 100 ms (at plugin/main.lua:1");
     check(environment.logged("[tick_loop] stopped: the tick handler"), "A stop is logged, which the console shows");
     ticks(host, environment, 4); // five errors, with the tick above
     running(host, "errors", environment);
@@ -2706,6 +4554,9 @@ void a_runaway_plugin_is_stopped_and_the_rest_go_on() {
         [](const auto& line) { return line.starts_with("[chatty] line "); });
     check(chatty == 50, "50 lines a second, and the rest left out: " + std::to_string(chatty));
     ticks(host, environment, 30);
+    for (const auto* id : {"memory", "memory_caught"}) stopped(host, id, "more than 512 MB");
+    check(!environment.logged("survived the memory bomb"), "A memory bomb cannot be caught and carried on from");
+    running(host, "churn", environment); // what it let go of is collected before it counts against it
     running(host, "bystander", environment);
     check(environment.logged("bystander ticked 30"), "The others go on ticking");
     const auto unloading = std::chrono::steady_clock::now();
@@ -2716,13 +4567,43 @@ void a_runaway_plugin_is_stopped_and_the_rest_go_on() {
     check(total < 20, "and none of it hangs the host: " + std::to_string(total) + " s");
 }
 
+// The player's own limits (plugins::LimitChoices, as the host takes them): a slow plugin runs on
+// where the player has slow plugins left alone, or allowed longer; one already running takes the new
+// limits; and with ReSkate's own given back, it is stopped as before.
+void the_player_sets_how_strict_the_limits_are() {
+    TestEnvironment environment;
+    Limits lenient;
+    lenient.tick_ms = std::numeric_limits<double>::infinity();
+    lenient.errors = std::numeric_limits<int>::max();
+    Host host(environment, Side::client, lenient);
+    host.apply({script("busy", R"(reskate.on("tick", function() local s = os.clock() while os.clock() - s < 0.020 do end end))"),
+        script("faulty", R"(reskate.on("tick", function() error("again") end))")});
+    ticks(host, environment, 60 * 7);
+    running(host, "busy", environment);
+    running(host, "faulty", environment);
+    // Allowed 25 ms a tick, 20 ms is within it.
+    Limits longer;
+    longer.tick_ms = 25;
+    host.set_limits(longer);
+    ticks(host, environment, 60 * 7);
+    running(host, "busy", environment);
+    stopped(host, "faulty", "more than 5 errors");
+    // ReSkate's own again: the one running is held to them from then on.
+    host.set_limits({});
+    ticks(host, environment, 60 * 7);
+    stopped(host, "busy", "ms a tick for 5 s, over its 16 ms");
+}
+
 void a_plugin_over_its_time_budget_is_stopped() {
     TestEnvironment environment;
     Host host(environment, Side::client);
-    host.apply({script("busy", R"(reskate.on("tick", function() local s = os.clock() while os.clock() - s < 0.004 do end end))"),
+    // 20 ms a tick is over the 16 ms budget; 3 ms, which a slow PC could take for a fair plugin, is not.
+    host.apply({script("busy", R"(reskate.on("tick", function() local s = os.clock() while os.clock() - s < 0.020 do end end))"),
+        script("steady", R"(reskate.on("tick", function() local s = os.clock() while os.clock() - s < 0.003 do end end))"),
         script("light", R"(reskate.on("tick", function() local s = 0 for i = 1, 100 do s += i end end))")});
-    ticks(host, environment, 60 * 5);
-    stopped(host, "busy", "ms a tick for 3 s");
+    ticks(host, environment, 60 * 7);
+    stopped(host, "busy", "ms a tick for 5 s, over its 16 ms");
+    running(host, "steady", environment);
     running(host, "light", environment);
 }
 
@@ -2839,6 +4720,10 @@ void the_skater_can_be_read_moved_and_the_world_probed() {
     host.apply({script("bare", R"(
         local ok, err = pcall(reskate.skater.get)
         assert(not ok and err:find("skater.read"), err)
+        ok, err = pcall(reskate.skater.read_pose)
+        assert(not ok and err:find("skater.read"), err)
+        ok, err = pcall(reskate.skater.pose, buffer.create(395 * 40))
+        assert(not ok and err:find("skater.animation"), err)
         ok, err = pcall(reskate.skater.teleport, vector.create(0, 0, 0))
         assert(not ok and err:find("skater.teleport"), err)
         ok, err = pcall(reskate.world.raycast, vector.create(0, 1, 0), vector.create(0, -1, 0))
@@ -2909,6 +4794,62 @@ void the_skater_can_be_read_moved_and_the_world_probed() {
     running(host, "mover", environment);
 }
 
+void teleport_equipment_choices_keep_permissions_and_host_limits() {
+    TestEnvironment environment;
+    environment.local_skater = SkaterState{{1, 0, 2}, 1.5f, 0, 0, false, 0};
+    Host host(environment, Side::client);
+    host.apply({script("bare", R"(
+        for _, on_board in ipairs({true, false}) do
+            local ok, err = pcall(reskate.skater.teleport, vector.create(10, 0, 20), nil, {on_board = on_board})
+            assert(not ok and err:find("skater.teleport"), err)
+        end
+        reskate.log("equipment permission refused")
+    )"), script("teleport-options", R"(
+        reskate.console.command("choose-teleport", "equipment", function(args)
+            local options
+            if args[1] == "on" then options = {on_board = true}
+            elseif args[1] == "off" then options = {on_board = false}
+            elseif args[1] == "empty" then options = {} end
+            local ok, why = reskate.skater.teleport(vector.create(10, 0, 20), nil, options)
+            reskate.log("choice " .. tostring(ok) .. " " .. tostring(why))
+        end)
+        reskate.console.command("bad-teleport-options", "validation", function()
+            for _, bad in ipairs({false, true, 0, "on", {true}, {on_board = 1}, {on_board = "false"},
+                {on_board = {}}, {on_board = function() end}, {on_board = true, stance = 1}, {["on_board\0extra"] = true}}) do
+                assert(not pcall(reskate.skater.teleport, vector.create(10, 0, 20), nil, bad), "invalid teleport options")
+            end
+            reskate.log("equipment options refused")
+        end)
+    )", R"("console", "skater.teleport")")});
+    running(host, "bare", environment);
+    check(environment.logged("equipment permission refused") && environment.teleports.empty(),
+          "Equipment choices require the existing teleport permission and cannot reach the host without it");
+    check(host.run_console("bad-teleport-options") && environment.logged("equipment options refused") && environment.teleports.empty(),
+          "Non-tables, non-boolean choices and unknown keys are rejected before forwarding");
+    check(host.run_console("choose-teleport on") && host.run_console("choose-teleport off") && environment.teleports.size() == 2 &&
+          environment.teleport_equipment == std::vector<std::optional<bool>>{true, false} &&
+          environment.teleports[0].first == Vec3{10, 0, 20} && std::abs(environment.teleports[0].second - 1.5f) < 1e-6f,
+          "True and false remain distinct per-request choices with the existing default heading");
+    host.run_console("choose-teleport");
+    check(environment.teleports.size() == 2 && environment.logged("asked more than twice in a second"),
+          "Equipment choices and legacy calls share the existing teleport rate limit");
+    environment.now += 1000;
+    check(host.run_console("choose-teleport") && host.run_console("choose-teleport empty") && environment.teleports.size() == 4 &&
+          !environment.teleport_equipment[2].has_value() && !environment.teleport_equipment[3].has_value(),
+          "Omitted and empty options forward no equipment override");
+    environment.now += 1000;
+    environment.teleport_forbidden = true;
+    host.run_console("choose-teleport on");
+    check(environment.teleports.size() == 4 && environment.logged("the host has turned teleporting off"),
+          "An explicit equipment choice cannot bypass the host teleport policy");
+    environment.teleport_forbidden = false;
+    environment.teleport_unavailable = true;
+    host.run_console("choose-teleport off");
+    check(environment.teleports.size() == 4 && environment.logged("teleporting is unavailable"),
+          "An explicit equipment choice cannot bypass an unavailable skater or load");
+    running(host, "teleport-options", environment);
+}
+
 void tricks_reach_plugins_that_ask_for_them() {
     TestEnvironment environment;
     Host host(environment, Side::client);
@@ -2928,7 +4869,7 @@ void tricks_reach_plugins_that_ask_for_them() {
         reskate.on("line_broken", function(e) reskate.log("broken by a " .. e.reason) end)
         reskate.console.command("score", "x", function()
             local s = reskate.score.current()
-            reskate.log(s and string.format("score %.0f x%.1f %s", s.line, s.multiplier, tostring(s.in_trick)) or "no score")
+            reskate.log(s and string.format("score %.0f x%.1f %s %.2f", s.line, s.multiplier, tostring(s.in_trick), s.timer) or "no score")
         end)
     )", R"("console", "events.tricks")")});
     check(host.wants_tricks(), "With a plugin that has events.tricks, tricks are read");
@@ -2950,9 +4891,9 @@ void tricks_reach_plugins_that_ask_for_them() {
     check(environment.logged("[tricks] started at 1 2 3") && environment.logged("[tricks] landed 250 x2.0 from 1 to 9 in 1200 ms") &&
           environment.logged("[tricks] broken by a slam"), "Each trick event reaches it, with its values\n" + environment.all());
     host.run_console("score");
-    environment.score_now = ScoreState{708, 2, true};
+    environment.score_now = ScoreState{708, 2, true, {}, {}, false, 0.5f};
     host.run_console("score");
-    check(environment.logged("[tricks] no score") && environment.logged("[tricks] score 708 x2.0 true"), "and the score HUD as it is");
+    check(environment.logged("[tricks] no score") && environment.logged("[tricks] score 708 x2.0 true 0.50"), "and the score HUD as it is");
     running(host, "tricks", environment);
 }
 
@@ -2983,6 +4924,1595 @@ void plugins_draw_pictures() {
     check(environment.layers[0].shapes[1].kind == plugin_ui::Shape::Kind::world_image && environment.layers[0].shapes[1].radius == 1.5f &&
               environment.layers[0].shapes[1].style.uv[2] == 0.5f && environment.layers[0].shapes[1].style.uv[3] == 0.25f,
           "and in the world, so many metres tall, a part of it");
+}
+
+// The drawing a plugin with screens of its own needs: lines that stay open, triangles of its own (through
+// a picture or not), what was drawn turned, moved and faded after, a letter's own measure, and
+// pictures out of its data folder. None of it is one plugin's: a chart, a compass, a label on a slant.
+void plugins_draw_meshes_marks_and_data_pictures() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    const std::string main = R"(
+        local V = vector.create
+        reskate.on("draw", function(d)
+            -- A chart's line: open, not back to its first point.
+            d:poly({V(0, 50, 0), V(20, 10, 0), V(40, 30, 0), V(60, 5, 0)}, {closed = false, thickness = 3})
+            d:poly({V(0, 0, 0), V(10, 0, 0), V(0, 10, 0)})
+            -- A compass needle: two triangles in their own colours.
+            d:mesh({100, 100, 0, 0, 0xff0000ff,  110, 140, 0, 0, 0xff0000ff,  90, 140, 0, 0, 0x800000ff,  100, 180, 0, 0, 0xffffffff},
+                   {1, 2, 3, 2, 4, 3})
+            -- A picture cut to a triangle.
+            d:mesh({0, 0, 0, 0, 0xffffffff,  64, 0, 1, 0, 0xffffffff,  32, 64, 0.5, 1, 0xffffff80}, {1, 2, 3}, {image = "icons/flag.png"})
+            assert(not pcall(d.mesh, d, {0, 0, 0, 0}, {1, 2, 3}), "five numbers a corner")
+            assert(not pcall(d.mesh, d, {0, 0, 0, 0, 1, 1, 1, 0, 0, 1, 2, 2, 0, 0, 1}, {1, 2, 4}), "a triangle of its own corners")
+            assert(not pcall(d.mesh, d, {0, 0, 0, 0, 1, 1, 1, 0, 0, 1, 2, 2, 0, 0, 1}, {1, 2}), "three corners a triangle")
+            assert(not pcall(d.mesh, d, {0, 0, 0, 0, 1, 1, 1, 0, 0, 1, 2, 2, 0, 0, 1}, {1, 2, 3}, {image = "../x.png"}), "its own pictures")
+            -- A label on a slant: what was drawn since the mark, turned about its middle.
+            local label = d:mark()
+            d:rect(V(200, 200, 0), V(300, 230, 0), {fill = true})
+            d:text(V(210, 205, 0), "SALE")
+            d:adjust(label, {rotate = math.rad(-4), about = V(250, 215, 0)})
+            -- A list's rows, faded at the ends of its box, and a card sliding in.
+            local rows = d:mark()
+            d:text(V(10, 400, 0), "a row")
+            d:adjust(rows, {fade = {top = 390, bottom = 600, band = 20, taller = 100}, offset = V(0, 12, 0), alpha = 0.5})
+            assert(label == 1 and rows == 2, "marks are numbered from 1 each frame")
+            assert(not pcall(d.adjust, d, 3, {alpha = 1}), "only a mark of this frame")
+            assert(not pcall(d.adjust, d, rows, {alpha = 2}), "alpha 0 to 1")
+            assert(not pcall(d.adjust, d, rows, {rotate = 1}), "a turn is about a point")
+            -- A letter's own measure, and a text with letters past ASCII.
+            local h = d:glyph("H", {font = "heading", size = 40})
+            assert(h and math.abs(h.advance - 24) < 0.01 and h.top == 8 and h.bottom == 32 and h.left == 2 and h.right == 22, "a letter's box")
+            assert(d:glyph("\u{416}", {font = "heading", size = 40}).advance == 30, "a Cyrillic letter's advance")
+            assert(d:measure("\u{416}\u{416}", {font = "heading", size = 40}).x == 60, "measured by its letters, not its bytes")
+            assert(d:measure("H\u{e9}", {font = "heading", size = 40}).x == 24 + 20, "one the font lacks is as wide as ?")
+            -- A picture the plugin wrote into its data folder, drawn again when it is written again.
+            d:image("data:covers/mine.png", V(0, 0, 0), V(32, 32, 0))
+            d:image("data:covers/none.png", V(0, 0, 0), V(32, 32, 0))
+            assert(not pcall(d.image, d, "data:../other/x.png", V(0, 0, 0), V(1, 1, 0)), "only its own data folder")
+            assert(not pcall(d.image, d, "data:notes.txt", V(0, 0, 0), V(1, 1, 0)), "only pictures")
+            reskate.log("drew")
+        end)
+        reskate.console.command("repaint", "x", function() reskate.files.write("covers/mine.png", "another") end)
+    )";
+    // A font as the overlay hands it over: 20 pixels, every letter 12 wide in a box, and a Cyrillic one.
+    plugin_ui::detail::FontMetrics metrics;
+    metrics.size = 20;
+    metrics.advance.fill(12);
+    metrics.advance['?' - 32] = 10;
+    metrics.box.fill({1, 4, 11, 16});
+    metrics.wide = {{0x416, 15.0f}};
+    plugin_ui::set_font(2, metrics);
+    plugin_ui::set_display(1920, 1080);
+    environment.fake.files["shapes/covers/mine.png"] = "a png";
+    host.apply({package("shapes", {{manifest_file, manifest(R"("overlay", "files", "console")")}, {"plugin/main.lua", main},
+                                   {"icons/flag.png", "not really a png"}}),
+                script("plain", R"(
+        reskate.on("draw", function(d)
+            local ok, why = pcall(d.image, d, "data:covers/mine.png", vector.create(0, 0, 0), vector.create(1, 1, 0))
+            assert(not ok and why:find("files"), why)
+            reskate.log("refused")
+        end)
+    )", R"("overlay")")});
+    ticks(host, environment, 1);
+    running(host, "shapes", environment);
+    check(environment.logged("[shapes] drew"), "A plugin draws lines, triangles and adjusted shapes\n" + environment.all());
+    check(environment.logged("[plain] refused"), "A data folder's picture needs the files permission\n" + environment.all());
+    using Kind = plugin_ui::Shape::Kind;
+    const plugin_ui::Layer* layer{};
+    for (const auto& one : environment.layers) if (one.plugin == "shapes") layer = &one;
+    check(layer && layer->shapes.size() == 12, "Each is one shape\n" + environment.all());
+    const auto& shapes = layer->shapes;
+    check(shapes[0].kind == Kind::poly && shapes[0].fit == 1 && shapes[1].fit == 0, "A polygon's outline can stay open");
+    check(shapes[2].kind == Kind::mesh && shapes[2].points.size() == 4 && shapes[2].indices == std::vector<std::uint16_t>{0, 1, 2, 1, 3, 2} &&
+              shapes[2].colours[2] == 0xff000080 && shapes[2].text.empty(), "A mesh is its corners, colours and triangles");
+    check(shapes[3].kind == Kind::mesh && shapes[3].text.ends_with("flag.png") && shapes[3].uvs[2] == std::array<float, 2>{0.5f, 1.0f},
+          "and can go through a picture of the package");
+    check(shapes[4].kind == Kind::mark && shapes[4].seed == 1 && shapes[7].kind == Kind::adjust && shapes[7].seed == 1 &&
+              std::abs(shapes[7].turn + 0.0698132f) < 1e-5f && shapes[7].points[0][0] == 250 && shapes[7].alpha == 1 && shapes[7].fit == 0,
+          "What was drawn since a mark is turned about a point");
+    check(shapes[10].kind == Kind::adjust && shapes[10].seed == 2 && shapes[10].fit == 3 && shapes[10].edge == 20 &&
+              shapes[10].points[2] == plugin_ui::Vec3{390, 600, 100} && shapes[10].points[1][1] == 12 && shapes[10].alpha == 0.5f,
+          "or moved, faded, and faded out at the ends of a box");
+    check(shapes[11].kind == Kind::image && shapes[11].text.find("mine.png|") != std::string::npos,
+          "A data folder's picture is drawn by its file and a stamp, and one that is not there is not drawn");
+    const auto first = shapes[11].text;
+    host.run_console("repaint");
+    environment.now += 600;
+    ticks(host, environment, 1);
+    for (const auto& one : environment.layers) if (one.plugin == "shapes") layer = &one;
+    check(layer->shapes.size() == 12 && layer->shapes[11].text != first && layer->shapes[11].text.find("mine.png|") != std::string::npos,
+          "Written again, it is another picture\n" + environment.all());
+    plugin_ui::set_font(2, {});
+}
+
+// Fonts of a plugin's own: its manifest names the font files of its package that its texts may be
+// drawn in.
+void a_manifest_names_its_fonts() {
+    const auto with = [](const std::string& fonts) { return R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["overlay"], "fonts": )" + fonts + "}"; };
+    const auto read = parse_manifest(with(R"(["fonts/Display-Regular.ttf", "fonts/Digits.OTF", "fonts/Display-Regular.ttf"])"));
+    check(read.fonts == std::vector<std::string>{"fonts/Display-Regular.ttf", "fonts/Digits.OTF"}, "A manifest's fonts are read, each once");
+    check(parse_manifest(manifest()).fonts.empty() && parse_manifest(with("[]")).fonts.empty(), "and a manifest need have none");
+    check(parse_manifest(R"({"api": 1, "entry": "plugin/main.lua", "fonts": ["a.ttf"]})").fonts.size() == 1, "Fonts need no permission of their own");
+    const auto refused = [&](const std::string& fonts, std::string_view because) {
+        try {
+            (void)parse_manifest(with(fonts));
+        } catch (const std::exception& error) {
+            check(std::string(error.what()).find(because) != std::string::npos, "Refused for \"" + std::string(error.what()) + "\", not " + std::string(because));
+            return;
+        }
+        throw std::runtime_error("Fonts that should be refused were read: " + fonts);
+    };
+    refused(R"(["1.ttf", "2.ttf", "3.ttf", "4.ttf", "5.ttf", "6.ttf", "7.ttf", "8.ttf", "9.ttf"])", "at most 8 font files");
+    refused(R"("fonts/Display-Regular.ttf")", "a list of at most 8 font files");
+    refused(R"([7])", "a list of font files");
+    refused(R"(["fonts/notes.txt"])", "\"fonts/notes.txt\" in \"fonts\" must be a .ttf or .otf file");
+    refused(R"(["fonts/Display.woff2"])", ".ttf or .otf");
+    refused(R"(["../other/Display.ttf"])", "\"../other/Display.ttf\" in \"fonts\" must be a path inside the mod folder");
+    refused(R"(["C:/Windows/Fonts/arial.ttf"])", "inside the mod folder");
+    refused(R"(["fonts\\Display.ttf"])", "inside the mod folder");
+
+    // That each is a file of the package, and not a huge one, is checked with the folder in hand.
+    const auto there = package("fonts_there", {{manifest_file, with(R"(["fonts/Display-Regular.ttf"])")}, {"plugin/main.lua", ""},
+                                               {"fonts/Display-Regular.ttf", "a font"}});
+    check(check_manifest_files(parse_manifest(with(R"(["fonts/Display-Regular.ttf"])")), there.directory).empty(), "A font that is in the package passes");
+    check(check_manifest_files(parse_manifest(with(R"(["fonts/Gone.ttf"])")), there.directory) == "\"fonts/Gone.ttf\" in \"fonts\" is not a file in the mod folder",
+          "One that is not there is refused");
+    std::filesystem::create_directories(there.directory / "fonts" / "Folder.ttf");
+    check(!check_manifest_files(parse_manifest(with(R"(["fonts/Folder.ttf"])")), there.directory).empty(), "and a folder by a font's name");
+    write(there.directory / "fonts" / "Huge.ttf", std::string(maximum_font_bytes + 1, 'x'));
+    check(check_manifest_files(parse_manifest(with(R"(["fonts/Huge.ttf"])")), there.directory) == "\"fonts/Huge.ttf\" in \"fonts\" is larger than 8 MB",
+          "and one larger than 8 MB");
+    write(there.directory / "fonts" / "Empty.ttf", "");
+    check(check_manifest_files(parse_manifest(with(R"(["fonts/Empty.ttf"])")), there.directory).find("cannot be read") != std::string::npos, "and an empty one");
+
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({there, package("fonts_gone", {{manifest_file, with(R"(["fonts/Gone.ttf"])")}, {"plugin/main.lua", ""}})});
+    running(host, "fonts_there", environment);
+    stopped(host, "fonts_gone", "\"fonts/Gone.ttf\" in \"fonts\" is not a file in the mod folder");
+}
+
+// A plugin draws and measures text in a font of its own, exactly as in one of the menus' fonts: any
+// plugin with screens of its own wants its own face on them.
+void plugins_draw_text_in_their_own_fonts() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    const std::string main = R"(
+        local V = vector.create
+        local display = "fonts/Display-Regular.ttf"
+        reskate.on("draw", function(d)
+            d:text(V(100, 100, 0), "WELCOME", {font = display, size = 40, align = "right", colour = "#ff8000"})
+            -- Measured by the font's own advances (8 a letter at its size of 20), not a menu font's (10).
+            assert(d:measure("WELCOME", {font = display, size = 40}).x == 7 * 16, "measured in its own font")
+            assert(d:measure("WELCOME", {font = "body", size = 40}).x == 7 * 20, "the menus' fonts measure as they did")
+            assert(d:measure("WELCOME", {size = 40}).x == d:measure("WELCOME", {font = "bold", size = 40}).x, "and bold is still the one when none is named")
+            local s = d:glyph("S", {font = display, size = 40})
+            assert(s.advance == 16 and s.left == 2 and s.top == 6 and s.right == 14 and s.bottom == 32, "a letter's box in its own font")
+            -- UTF-8: an accented letter the font has is its own (9), and one it lacks is drawn in body, so measured there (15).
+            assert(d:glyph("\u{e9}", {font = display, size = 40}).advance == 18, "an accented letter of its own")
+            assert(d:glyph("\u{416}", {font = display, size = 40}).advance == 30, "a letter it lacks is body's")
+            assert(d:measure("S\u{e9}\u{416}", {font = display, size = 40}).x == 16 + 18 + 30, "measured by its letters, each in the font that draws it")
+            -- Wrapped as the menus' fonts are: "AA AA" is 40 wide, and the third word would pass 50.
+            local wrapped = d:measure("AA AA AA", {font = display, size = 20, wrap = 50})
+            assert(wrapped.x == 40 and wrapped.y == 40, "wrapped to two lines")
+            d:text(V(10, 300, 0), "AA AA AA", {font = display, size = 20, wrap = 50})
+            -- In the world, and turned and faded with what else was drawn since a mark.
+            d:world_text(V(0, 1, -10), "over there", {font = display})
+            local label = d:mark()
+            d:text(V(210, 205, 0), "SALE", {font = display, size = 30})
+            d:adjust(label, {rotate = math.rad(-4), about = V(250, 215, 0), alpha = 0.5})
+            -- A font file the manifest does not name is refused, whether or not it is in the package.
+            local ok, why = pcall(d.text, d, V(0, 0, 0), "x", {font = "fonts/Other.ttf"})
+            assert(not ok and why:find("a font file is named in the manifest's \"fonts\" first", 1, true), why)
+            ok, why = pcall(d.measure, d, "x", {font = "../elsewhere/Display-Regular.ttf"})
+            assert(not ok and why:find("named in the manifest's \"fonts\" first", 1, true), why)
+            ok, why = pcall(d.text, d, V(0, 0, 0), "x", {font = "comic"})
+            assert(not ok and why:find("font is", 1, true), why)
+            -- One the game cannot read is body: drawn so, and measured so.
+            d:text(V(0, 500, 0), "plain", {font = "fonts/unreadable.ttf", size = 20})
+            assert(d:measure("plain", {font = "fonts/unreadable.ttf", size = 20}).x == 50, "a font that cannot be read measures as body")
+            assert(d:glyph("p", {font = "fonts/unreadable.ttf", size = 20}).advance == 10, "letter by letter too")
+            reskate.log("drew")
+        end)
+    )";
+    plugin_ui::detail::FontMetrics body;
+    body.size = 20;
+    body.advance.fill(10);
+    body.box.fill({1, 4, 9, 16});
+    body.wide = {{0x416, 15.0f}};
+    plugin_ui::set_font(0, body);
+    plugin_ui::set_font(1, body);
+    plugin_ui::set_display(1920, 1080);
+    const std::string fonts = R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["overlay"], "fonts": ["fonts/Display-Regular.ttf", "fonts/unreadable.ttf"]})";
+    const std::string unseen = R"({"api": 1, "entry": "plugin/main.lua", "fonts": ["fonts/Display-Regular.ttf"]})";
+    host.apply({package("signs", {{manifest_file, fonts}, {"plugin/main.lua", main}, {"fonts/Display-Regular.ttf", "a font"}, {"fonts/unreadable.ttf", "not one"},
+                                  {"fonts/Other.ttf", "a font the manifest does not name"}}),
+                // A font is no way round the permission drawing needs: without it there is no draw handler to draw in.
+                package("unseen", {{manifest_file, unseen}, {"fonts/Display-Regular.ttf", "a font"}, {"plugin/main.lua", R"(
+        local ok, why = pcall(reskate.on, "draw", function(d) d:text(vector.create(0, 0, 0), "x", {font = "fonts/Display-Regular.ttf"}) end)
+        assert(not ok and why:find("overlay"), why)
+        reskate.log("refused")
+    )"}})});
+    ticks(host, environment, 3);
+    running(host, "signs", environment);
+    running(host, "unseen", environment);
+    check(environment.logged("[signs] drew"), "A plugin draws and measures text in its own font\n" + environment.all());
+    check(environment.logged("[unseen] refused"), "Drawing in a font still needs the overlay permission\n" + environment.all());
+    using Kind = plugin_ui::Shape::Kind;
+    check(environment.layers.size() == 1 && environment.layers[0].plugin == "signs", "Only the plugin that may draw has a layer\n" + environment.all());
+    const auto& layer = environment.layers[0];
+    check(layer.fonts && layer.fonts->size() == 2 && (*layer.fonts)[0].ends_with("Display-Regular.ttf") &&
+              std::filesystem::path((*layer.fonts)[0]).is_absolute() && (*layer.fonts)[1].ends_with("unreadable.ttf"),
+          "The layer says where the plugin's fonts are, in its manifest's order");
+    const auto& shapes = layer.shapes;
+    check(shapes.size() == 7, "Each text is one shape\n" + environment.all());
+    check(shapes[0].kind == Kind::text && shapes[0].text == "WELCOME" && shapes[0].style.font == plugin_ui::own_fonts && shapes[0].style.size == 40 &&
+              shapes[0].style.align == 2 && shapes[0].style.colour == 0xff0080ff,
+          "A text carries its font's number, and its style as any text does");
+    check(shapes[1].style.font == plugin_ui::own_fonts && shapes[1].style.wrap == 50, "wrapped too");
+    check(shapes[2].kind == Kind::world_text && shapes[2].style.font == plugin_ui::own_fonts, "and in the world");
+    check(shapes[3].kind == Kind::mark && shapes[4].kind == Kind::text && shapes[4].style.font == plugin_ui::own_fonts && shapes[5].kind == Kind::adjust &&
+              shapes[5].alpha == 0.5f,
+          "It is adjusted with whatever else was drawn since a mark");
+    check(shapes[6].text == "plain" && shapes[6].style.font == 1, "A text in a font that cannot be read is body's");
+    const auto said = std::count_if(environment.logs.begin(), environment.logs.end(),
+                                    [](const auto& line) { return line.find("the font fonts/unreadable.ttf cannot be read") != std::string::npos; });
+    check(said == 1, "which is said once\n" + environment.all());
+    check(environment.fake.font_asks == std::vector<std::string>{"signs fonts/Display-Regular.ttf", "signs fonts/unreadable.ttf"},
+          "The game is asked for a font's metrics once, however often it is drawn");
+    // What the overlay sets a text with is what measured it: each character's place adds up to its width.
+    const auto metrics = environment.fake.plugin_font_metrics("signs", "fonts/Display-Regular.ttf", std::filesystem::path((*layer.fonts)[0]));
+    struct Placed {
+        std::uint32_t code;
+        float x;
+        int line;
+        bool own;
+    };
+    std::vector<Placed> placed;
+    const auto extent = plugin_ui::set_text(*metrics, &body, 20, "AA AA \xd0\x96", 50,
+                                            [&](std::uint32_t code, float x, int line, bool own) { placed.push_back({code, x, line, own}); });
+    check(extent == plugin_ui::measure(*metrics, 20, "AA AA \xd0\x96", 50) && extent == std::array<float, 2>{40, 40}, "A set text is as big as it measured");
+    check(placed.size() == 6 && placed[0].x == 0 && placed[0].own && placed[2].code == ' ' && placed[2].x == 16 && placed[4].x == 32 && placed[4].line == 0 &&
+              placed[5].code == 0x416 && placed[5].x == 0 && placed[5].line == 1 && !placed[5].own,
+          "Each character has its place: a wrapped word starts its line without its space, and one the font lacks is body's");
+    plugin_ui::set_font(0, {});
+    plugin_ui::set_font(1, {});
+}
+
+// A use that is not a menu: a speedometer's digits in a seven-segment face, kept to the right of a
+// box by measuring them, and a clock whose digits each sit in a cell so they do not shuffle about.
+void a_plugin_sets_a_speedometer_in_its_own_digits() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    const std::string main = R"(
+        local V = vector.create
+        local digits = {font = "fonts/digits.otf", size = 60, shadow = false}
+        local speed, time = 42, "1:07"
+        reskate.on("draw", function(d)
+            -- The speed ends at x = 1800 whatever its digits are: the text starts its own width before it.
+            local text = tostring(speed)
+            local wide = d:measure(text, digits).x
+            assert(wide == #text * 42, "each digit is 14 wide at 20, so 42 at 60")
+            d:text(V(1800 - wide, 900, 0), text, digits)
+            d:text(V(1808, 930, 0), "km/h", {font = "body", size = 20})
+            -- The clock: every character in a cell as wide as a digit, the colon in the middle of its own.
+            local cell = d:glyph("0", digits).advance
+            assert(cell == 42 and d:glyph(":", digits).advance == 18, "a digit's and the colon's advance")
+            local x = 1800 - #time * cell
+            for i = 1, #time do
+                local c = time:sub(i, i)
+                d:text(V(x + (cell - d:glyph(c, digits).advance) / 2, 820, 0), c, digits)
+                x += cell
+            end
+            -- A face of digits alone still measures a letter: body draws it.
+            assert(d:measure("42 km", digits).x == 2 * 42 + 3 * 30, "what the face lacks is measured in body")
+            speed += 965
+        end)
+    )";
+    plugin_ui::detail::FontMetrics body;
+    body.size = 20;
+    body.advance.fill(10);
+    plugin_ui::set_font(1, body);
+    plugin_ui::set_display(1920, 1080);
+    const std::string manifest_text = R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["overlay"], "fonts": ["fonts/digits.otf"]})";
+    host.apply({package("speedo", {{manifest_file, manifest_text}, {"plugin/main.lua", main}, {"fonts/digits.otf", "a font"}})});
+    ticks(host, environment, 1);
+    running(host, "speedo", environment);
+    check(environment.layers.size() == 1 && environment.layers[0].shapes.size() == 6, "The speed, its unit and the clock's four characters\n" + environment.all());
+    const auto* shapes = &environment.layers[0].shapes;
+    check((*shapes)[0].text == "42" && (*shapes)[0].points[0][0] == 1800 - 84 && (*shapes)[0].style.font == plugin_ui::own_fonts && !(*shapes)[0].style.shadow,
+          "Two digits start two digits' width before the box's edge");
+    check((*shapes)[1].text == "km/h" && (*shapes)[1].style.font == 1, "The unit beside them is in a menu font");
+    check((*shapes)[2].text == "1" && (*shapes)[2].points[0][0] == 1800 - 4 * 42 && (*shapes)[3].text == ":" && (*shapes)[3].points[0][0] == 1800 - 3 * 42 + 12 &&
+              (*shapes)[5].text == "7" && (*shapes)[5].points[0][0] == 1800 - 42,
+          "The clock's characters are each in their cell");
+    ticks(host, environment, 1);
+    running(host, "speedo", environment);
+    shapes = &environment.layers[0].shapes;
+    check((*shapes)[0].text == "1007" && (*shapes)[0].points[0][0] == 1800 - 4 * 42, "Four digits start four digits' width before it: the number stays against the edge");
+    check(environment.fake.font_asks.size() == 1, "and the font was read once");
+    plugin_ui::set_font(1, {});
+}
+
+// The glyph pages behind those texts, as far as they are sums (Extension/UI/Overlay/glyph_pages.h):
+// the size glyphs are made at, where they go on a page, and which pages make way.
+void glyph_pages_are_sized_filled_and_let_go() {
+    namespace pages = dingosdk::overlay::glyph_pages;
+    // Sizes: every 2 pixels to 32, every 4 to 96, every 8 to 256, never smaller than the text.
+    check(pages::size_for(18) == 18 && pages::size_for(18.2f) == 20 && pages::size_for(31.5f) == 32 && pages::size_for(32) == 32, "Up to 32 pixels, every 2");
+    check(pages::size_for(33) == 36 && pages::size_for(36) == 36 && pages::size_for(95.1f) == 96, "then every 4 up to 96");
+    check(pages::size_for(97) == 104 && pages::size_for(250) == 256 && pages::size_for(256) == 256, "then every 8 up to 256");
+    check(pages::size_for(2.7f) == 8 && pages::size_for(0) == 8 && pages::size_for(-1) == 8 && pages::size_for(800) == 256, "and no smaller than 8 or larger than 256");
+    int sizes = 0, last = 0;
+    for (float pixels = 8; pixels <= 256; pixels += 0.25f) {
+        const int made = pages::size_for(pixels);
+        check(static_cast<float>(made) >= pixels && static_cast<float>(made) < pixels * 1.25f + 0.01f, "A glyph is made no smaller than it is drawn, and at most a quarter larger");
+        check(made >= last, "A larger text is never made smaller");
+        if (made != last) ++sizes;
+        last = made;
+    }
+    check(sizes == 13 + 16 + 20, "Text from 8 to 256 pixels is made at 49 sizes");
+
+    // Places: boxes on a page do not touch each other or its edge, and the page grows as they need.
+    struct Box {
+        int x, y, w, h;
+    };
+    pages::Shelves shelves;
+    std::vector<Box> boxes;
+    check(shelves.height == pages::least_page_height, "A page starts small");
+    std::uint32_t seed = 12345;
+    const auto next = [&](int low, int high) {
+        seed = seed * 1664525u + 1013904223u;
+        return low + static_cast<int>((seed >> 8) % static_cast<std::uint32_t>(high - low + 1));
+    };
+    int heights = 0, before = shelves.height;
+    for (;;) {
+        const int w = next(3, 40), h = next(8, 48);
+        const auto place = shelves.find(w, h);
+        if (!place) break;
+        check(place->height >= shelves.height && place->height <= pages::most_page_height && (place->height & (place->height - 1)) == 0,
+              "A page grows by doubling, to at most 1024");
+        shelves.take(*place, w, h);
+        check(place->x >= 1 && place->y >= 1 && place->x + w + 1 <= pages::page_width && place->y + h + 1 <= shelves.height, "A box is on the page, a pixel inside its edge");
+        boxes.push_back({place->x, place->y, w, h});
+        if (shelves.height != before) ++heights;
+        before = shelves.height;
+    }
+    check(heights == 4 && shelves.height == pages::most_page_height, "The page doubled from 64 to 1024 as it filled");
+    long long area = 0;
+    for (const auto& box : boxes) area += static_cast<long long>(box.w) * box.h;
+    check(boxes.size() > 800 && area * 2 > static_cast<long long>(pages::page_width) * pages::most_page_height,
+          std::format("and held more than half its area in glyphs before it was full: {} boxes, {} pixels", boxes.size(), area));
+    // (Each against its neighbours on the page: sorted by row, a box is compared with those that could reach it.)
+    std::sort(boxes.begin(), boxes.end(), [](const Box& a, const Box& b) { return a.y != b.y ? a.y < b.y : a.x < b.x; });
+    for (std::size_t i = 0; i < boxes.size(); ++i)
+        for (std::size_t j = i + 1; j < boxes.size() && boxes[j].y <= boxes[i].y + boxes[i].h; ++j) {
+            const auto& a = boxes[i];
+            const auto& b = boxes[j];
+            const bool apart = a.x + a.w + 1 <= b.x || b.x + b.w + 1 <= a.x || a.y + a.h + 1 <= b.y || b.y + b.h + 1 <= a.y;
+            check(apart, "Two boxes are a pixel apart at least");
+        }
+    pages::Shelves fresh;
+    check(!fresh.find(0, 5) && !fresh.find(5, 0) && !fresh.find(pages::page_width - 1, 5) && !fresh.find(5, pages::most_page_height - 1),
+          "A box with no size, or too large for any page, has no place");
+    const auto widest = fresh.find(pages::page_width - 2, pages::most_page_height - 2);
+    check(widest && widest->x == 1 && widest->y == 1 && widest->height == pages::most_page_height, "The largest box a page takes fills it");
+    const auto unchanged = fresh.find(10, 10);
+    check(unchanged && unchanged->height == pages::least_page_height && fresh.x == 1 && fresh.y == 1, "Asking where a box would go moves nothing");
+
+    // Letting go: the pages drawn from longest ago, never one drawn from in the last frame, and only as many as it takes.
+    const std::size_t mb = 1u << 20;
+    const std::vector<pages::Held> held{{4 * mb, 10.0}, {4 * mb, 3.0}, {2 * mb, 7.0}, {4 * mb, 20.0}, {1 * mb, 5.0}};
+    check(pages::make_room(held, mb, 16 * mb, 20.0) == std::vector<std::size_t>{}, "With room, nothing goes");
+    check(pages::make_room(held, 2 * mb, 16 * mb, 20.0) == std::vector<std::size_t>{1}, "Without, the page drawn from longest ago goes");
+    check(pages::make_room(held, 8 * mb, 16 * mb, 20.0) == (std::vector<std::size_t>{1, 4, 2}), "then the next oldest, as many as it takes");
+    check(pages::make_room(held, 12 * mb, 16 * mb, 20.0) == (std::vector<std::size_t>{1, 4, 2, 0}), "down to the pages of the last frame");
+    check(!pages::make_room(held, 13 * mb, 16 * mb, 20.0), "A page drawn from in the last frame never goes: then there is no room");
+    check(pages::make_room(held, 13 * mb, 16 * mb, 21.0) == (std::vector<std::size_t>{1, 4, 2, 0, 3}), "Once it is no longer drawn it can");
+    check(!pages::make_room(held, 17 * mb, 16 * mb, 100.0) && pages::make_room({}, 16 * mb, 16 * mb, 0.0) == std::vector<std::size_t>{},
+          "and more than the whole cap never fits");
+    check(pages::bytes_of(pages::most_page_height) == 4 * mb && pages::most_bytes == 64 * mb, "A full page is 4 MB on the GPU, and all of them at most 64 MB");
+}
+
+// Files a plugin manages: a file's size and time, copies and moves, the Recycle Bin, a hash; a folder
+// beside the game it was granted by name; and hashes and zips of bytes it holds. A route planner's
+// routes, a replay tool's recordings: nothing here is one plugin's.
+void plugins_manage_files_and_granted_folders() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    const std::string main = R"(
+        local files = reskate.files
+        assert(files.write("notes/a.txt", "one"))
+        local i = files.info("notes/a.txt")
+        assert(i.size == 3 and i.folder == false and i.modified == 1000, "a file's size and time")
+        assert(files.info("notes").folder == true, "a folder")
+        local none, why = files.info("nothing.txt")
+        assert(none == nil and why == "not found")
+        assert(files.touch("notes/a.txt", 1234) and files.info("notes/a.txt").modified == 1234, "a file's time set")
+        assert(files.copy("notes/a.txt", "notes/b.txt") and files.read("notes/b.txt") == "one", "a copy")
+        assert(files.move("notes/b.txt", "kept/c.txt") and files.read("notes/b.txt") == nil and files.read("kept/c.txt") == "one", "a move")
+        assert(files.hash("kept/c.txt") == "hash of one", "a file's hash")
+        local ok, said = files.recycle({"notes/a.txt", "gone.txt"})
+        assert(not ok and said == "gone.txt: not found" and files.read("notes/a.txt") == "one", "all or none go to the Recycle Bin")
+        assert(files.recycle({"notes/a.txt", "kept/c.txt"}) and files.read("notes/a.txt") == nil, "to the Recycle Bin")
+        assert(not pcall(files.info, "../other/x.txt") and not pcall(files.move, "a.txt", "../x.txt") and not pcall(files.recycle, {"C:/x"}),
+               "only inside its folders")
+        assert(not pcall(files.touch, "notes/a.txt", -1), "a time since 1970")
+        -- A folder beside the game the manifest names.
+        assert(files.write("My Routes:park/loop.json", "{}") and files.read("My Routes:park/loop.json") == "{}", "a granted folder")
+        assert(#files.list("My Routes:") == 1 and files.list("My Routes:park")[1] == "loop.json", "listed")
+        assert(files.copy("My Routes:park/loop.json", "copy.json") and files.read("copy.json") == "{}", "between a granted folder and the data folder")
+        assert(not pcall(files.read, "Other:x.txt"), "only a folder the manifest names")
+        assert(not pcall(files.read, "My Routes:../x.txt") and not pcall(files.read, "My Routes:a:b"), "only inside it")
+        assert(not pcall(files.read, "My Routes:"), "a file call names a file")
+        -- Bytes it holds: hashes, and a zip's files.
+        assert(reskate.hash.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256")
+        assert(reskate.hash.crc32("123456789") == 0xCBF43926, "CRC-32")
+        local function stored(name, data)
+            local crc = reskate.hash.crc32(data)
+            local head = string.pack("<I4I2I2I2I2I2I4I4I4I2I2", 0x04034b50, 20, 0, 0, 0, 0, crc, #data, #data, #name, 0) .. name
+            local entry = string.pack("<I4I2I2I2I2I2I2I4I4I4I2I2I2I2I2I4I4", 0x02014b50, 20, 20, 0, 0, 0, 0, crc, #data, #data, #name, 0, 0, 0, 0, 0, 0) .. name
+            return head .. data .. entry .. string.pack("<I4I2I2I2I2I4I4I2", 0x06054b50, 0, 0, 1, 1, #entry, #head + #data, 0)
+        end
+        local entries = reskate.zip.entries(stored("tricks/a.txt", "hello"))
+        assert(#entries == 1 and entries[1].name == "tricks/a.txt" and entries[1].bytes == "hello", "a zip's files")
+        local bad = stored("a.txt", "hello")
+        bad = string.sub(bad, 1, 35) .. "J" .. string.sub(bad, 37)
+        local nothing, reason = reskate.zip.entries(bad)
+        assert(nothing == nil and reason == "a.txt in it is damaged", reason)
+        assert(reskate.zip.entries("not a zip") == nil, "only a zip")
+        reskate.log("managed")
+    )";
+    host.apply({package("keeper", {{manifest_file, R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["files", "files.folders"], "folders": ["My Routes"]})"},
+                                   {"plugin/main.lua", main}}),
+                script("plain", R"(
+        local ok, why = pcall(reskate.files.read, "My Routes:park/loop.json")
+        assert(not ok and why:find("files"), why)
+        ok, why = pcall(reskate.files.info, "a.txt")
+        assert(not ok and why:find("files"), why)
+        assert(reskate.hash.crc32("") == 0, "hashes need no permission")
+        reskate.log("refused")
+    )"), script("half", R"(
+        local ok, why = pcall(reskate.files.read, "My Routes:park/loop.json")
+        assert(not ok and why:find("files.folders", 1, true), why)
+        ok, why = pcall(reskate.files.list, "My Routes:")
+        assert(not ok and why:find("files.folders", 1, true), why)
+        reskate.log("its own folder only")
+    )", R"("files")")});
+    running(host, "keeper", environment);
+    check(environment.logged("[half] its own folder only"), "With files alone a plugin reaches no folder beside the game\n" + environment.all());
+    check(environment.logged("[keeper] managed"), "A plugin manages its files and a granted folder\n" + environment.all());
+    check(environment.logged("[plain] refused"), "A granted folder needs files.folders, and the rest needs files\n" + environment.all());
+    check(environment.fake.recycled == std::vector<std::string>{"notes/a.txt", "kept/c.txt"}, "What it recycled went to the Recycle Bin");
+    check(environment.fake.files.contains("keeper/My Routes:park/loop.json"), "A granted folder's path reaches the game with its folder");
+    const auto refused = [](const std::string& text, std::string_view because) {
+        try {
+            (void)parse_manifest(text);
+        } catch (const std::exception& error) {
+            return std::string_view(error.what()).find(because) != std::string_view::npos;
+        }
+        return false;
+    };
+    check(refused(R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["files", "files.folders"], "folders": ["Mods"]})", "none of the game's"),
+          "A plugin is not granted the Mods folder");
+    for (const auto* name : {"Data", "logs", "..", "a/b", ".hidden", "con", "nul.txt", "x:y", ""})
+        check(!granted_folder_name(name), std::string("Not a folder to grant: ") + name);
+    check(granted_folder_name("My Routes") && granted_folder_name("Replays-2"), "A plain name is");
+    check(refused(R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["files"], "folders": ["My Routes"]})", "files.folders"),
+          "Folders need their permission");
+    const auto groups = permission_groups(parse_manifest(R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["files", "files.folders"], "folders": ["My Routes"]})"));
+    check(std::any_of(groups.begin(), groups.end(), [](const auto& group) {
+              return group.category == "FILES" && group.risk == Risk::red &&
+                     std::find(group.phrases.begin(), group.phrases.end(), "Read and write files in folders beside the game (My Routes)") != group.phrases.end();
+          }), "The player is told which folders, in red");
+}
+
+// Pictures a plugin composes into files: drawing steps, checked and handed to the game, which draws
+// them off the plugin's thread and says how each went in a later tick; a text measured as a step
+// draws it; a picture's size. A postcard, a score card, a map's thumbnail: nothing here is one plugin's.
+void plugins_compose_pictures_from_steps() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    const std::string painter = R"(
+        local P = reskate.picture
+        local function said(name) return function(ok, why) reskate.log(name .. " " .. tostring(ok) .. " " .. tostring(why)) end end
+        -- A postcard: paper, a photo over it, a shade, a label on a slant, a mark in the corner.
+        assert(P.make("cards/one.png", 512, 512, {
+            {kind = "fill", colour = {0.1, 0.2, 0.3}},
+            {kind = "tile", picture = "art/paper.png", texel = 4},
+            {kind = "image", picture = "data:shots/a.jpg", fit = "cover", focus = 0.25, alpha = 0.9},
+            {kind = "image", picture = "art/badge.png", x = 10, y = 20, w = 64, h = 32},
+            {kind = "gradient", y0 = 300, y1 = 512, colour = {0, 0, 0}, a0 = 0, a1 = 0.8},
+            {kind = "layer", w = 420, h = 120, cx = 256, cy = 400, angle = -0.07, steps = {
+                {kind = "poly", points = {{0, 8}, {420, 0}, {410, 120}, {6, 112}}, colour = {1, 1, 1, 1}},
+                {kind = "poly", points = {{0, 0}, {10, 0}, {10, 10}}, picture = "art/paper.png", texel = 2},
+                {kind = "text", font = "fonts/hand.ttf", text = "Hello", size = 48, x = 210, y = 78, colour = {0, 0, 0}, align = "center"},
+            }},
+            {kind = "poly", points = {{0, 0}, {50, 0}, {25, 40}}, colour = {1, 0, 0, 0.5}},
+            {kind = "text", font = "fonts/hand.ttf", text = "corner", size = 12, x = 500, y = 500, colour = {1, 1, 1}, align = "right"},
+        }, said("one")))
+
+        -- What is not a picture to draw is an error that says what is wrong with it.
+        local function refused(why, path, width, height, steps)
+            local ok, message = pcall(P.make, path, width, height, steps)
+            assert(not ok and message:find(why, 1, true), why .. ": " .. tostring(message))
+        end
+        local function step_refused(why, step) refused(why, "cards/no.png", 64, 64, {step}) end
+        refused(".png", "cards/one.jpg", 64, 64, {})
+        refused("data folder", "../one.png", 64, 64, {})
+        refused("2048", "cards/no.png", 0, 64, {})
+        refused("2048", "cards/no.png", 64, 4096, {})
+        refused("2048", "cards/no.png", 64.5, 64, {})
+        refused("a step is a table", "cards/no.png", 64, 64, {"fill"})
+        step_refused("kind", {kind = "blur"})
+        step_refused("needs colour", {kind = "fill"})
+        step_refused("each 0 to 1", {kind = "fill", colour = {2, 0, 0}})
+        step_refused("each 0 to 1", {kind = "fill", colour = {1, 0}})
+        step_refused("not a finite", {kind = "image", picture = "art/badge.png", x = 0 / 0, y = 0, w = 1, h = 1})
+        step_refused("not a finite", {kind = "image", picture = "art/badge.png", x = 0, y = math.huge, w = 1, h = 1})
+        step_refused("million", {kind = "image", picture = "art/badge.png", x = 1e9, y = 0, w = 1, h = 1})
+        step_refused("needs w", {kind = "image", picture = "art/badge.png", x = 0, y = 0, h = 1})
+        step_refused("fit", {kind = "image", picture = "art/badge.png", fit = "contain"})
+        step_refused("alpha is 0 to 1", {kind = "image", picture = "art/badge.png", fit = "cover", alpha = 2})
+        step_refused("needs picture", {kind = "tile"})
+        step_refused(".png or .jpg", {kind = "tile", picture = "art/paper.gif"})
+        step_refused("package", {kind = "tile", picture = "../other/paper.png"})
+        step_refused("data folder", {kind = "tile", picture = "data:../other/a.png"})
+        step_refused("texel", {kind = "tile", picture = "art/paper.png", texel = 0})
+        step_refused("a1 is 0 to 1", {kind = "gradient", y0 = 0, y1 = 8, colour = {0, 0, 0}, a0 = 0, a1 = 1.5})
+        local triangle = {kind = "poly", points = {{0, 0}, {8, 0}, {8, 8}}, colour = {1, 1, 1}}
+        step_refused("\"poly\" and \"text\"", {kind = "layer", w = 8, h = 8, cx = 4, cy = 4, steps = {{kind = "layer", w = 8, h = 8, cx = 4, cy = 4, steps = {triangle}}}})
+        step_refused("\"poly\" and \"text\"", {kind = "layer", w = 8, h = 8, cx = 4, cy = 4, steps = {{kind = "fill", colour = {0, 0, 0}}}})
+        step_refused("4096", {kind = "layer", w = 5000, h = 8, cx = 4, cy = 4, steps = {triangle}})
+        step_refused("needs steps", {kind = "layer", w = 8, h = 8, cx = 4, cy = 4})
+        step_refused("at least 3 points", {kind = "poly", points = {{0, 0}, {8, 8}}, colour = {1, 1, 1}})
+        step_refused("{x, y}", {kind = "poly", points = {{0, 0}, {8, 8}, {1, "a"}}, colour = {1, 1, 1}})
+        step_refused("{x, y}", {kind = "poly", points = {{0, 0}, {8, 8}, {1, 0 / 0}}, colour = {1, 1, 1}})
+        step_refused("needs colour", {kind = "poly", points = {{0, 0}, {8, 0}, {8, 8}}})
+        local words = {kind = "text", font = "fonts/hand.ttf", text = "x", size = 12, x = 0, y = 0, colour = {1, 1, 1}}
+        local function text_refused(why, field, value)
+            local step = {}
+            for name, given in words do step[name] = given end
+            step[field] = value
+            step_refused(why, step)
+        end
+        text_refused("512 bytes", "text", string.rep("a", 513))
+        text_refused(".ttf or .otf", "font", "fonts/hand.woff")
+        text_refused("package", "font", "../other/hand.ttf")
+        text_refused("align", "align", "middle")
+        text_refused("size", "size", 0)
+        text_refused("needs text", "text", nil)
+
+        -- At its limits a picture is still drawn; one step or one point past them it is not, and a
+        -- layer's own steps count.
+        local steps, ring = {}, {}
+        for i = 1, 255 do steps[i] = {kind = "fill", colour = {0, 0, 0}} end
+        for i = 1, 20000 do ring[i] = {32 + 30 * math.cos(i), 32 + 30 * math.sin(i)} end
+        steps[256] = {kind = "poly", points = ring, colour = {1, 1, 1}}
+        assert(P.make("cards/full.png", 64, 64, steps))
+        steps[257] = {kind = "fill", colour = {0, 0, 0}}
+        refused("256 steps", "cards/no.png", 64, 64, steps)
+        steps[257] = nil
+        steps[255] = {kind = "layer", w = 8, h = 8, cx = 4, cy = 4, steps = {triangle}}
+        refused("256 steps", "cards/no.png", 64, 64, steps)
+        ring[20001] = {0, 0}
+        step_refused("20000 points", {kind = "poly", points = ring, colour = {1, 1, 1}})
+
+        -- Four a second, and the fifth is told so (it is not an error: it can be asked again).
+        assert(P.make("cards/three.png", 8, 8, {}))
+        assert(P.make("My Routes:cards/four.png", 8, 8, {}, said("four")))
+        local ok, why = P.make("cards/five.png", 8, 8, {})
+        assert(ok == false and why == "more than 4 pictures in a second", tostring(why))
+
+        -- A text is measured as it is drawn, and a picture says its size.
+        assert(P.text_width("fonts/hand.ttf", "Hello", 20) == 50, "a text's width")
+        local none, because = P.text_width("fonts/missing.ttf", "Hello", 20)
+        assert(none == nil and because == "the font cannot be read", tostring(because))
+        assert(not pcall(P.text_width, "fonts/hand.woff", "x", 20) and not pcall(P.text_width, "../other/hand.ttf", "x", 20), "a font of its package")
+        assert(not pcall(P.text_width, "fonts/hand.ttf", "x", 0) and not pcall(P.text_width, "fonts/hand.ttf", string.rep("a", 513), 20), "a size, a line")
+        local w, h = P.size("art/paper.png")
+        assert(w == 256 and h == 128, "a package picture's size")
+        w, h = P.size("data:shots/a.jpg")
+        assert(w == 64 and h == 32, "a data folder picture's size")
+        local nothing, reason = P.size("art/none.png")
+        assert(nothing == nil and reason:find("PNG"), tostring(reason))
+        assert(not pcall(P.size, "notes.txt") and not pcall(P.size, "data:../other/a.png"), "a picture of its own")
+
+        reskate.console.command("paint", "x", function(args)
+            local started, said_why = P.make("cards/" .. args[1] .. ".png", 8, 8, {}, said(args[1]))
+            reskate.log("asked " .. args[1] .. " " .. tostring(started) .. " " .. tostring(said_why))
+        end)
+        reskate.log("painted")
+    )";
+    // Not a square with a label: a score card, wide and short, its number against the right edge and a
+    // caption set left of it by the number's measure; and a map's thumbnail with a route over it,
+    // written into a folder beside the game.
+    const std::string scorer = R"(
+        local P = reskate.picture
+        local font, score = "fonts/digits.otf", "12,340"
+        local wide = P.text_width(font, score, 64)
+        assert(P.make("cards/score.png", 600, 200, {
+            {kind = "fill", colour = {0.05, 0.05, 0.08}},
+            {kind = "gradient", y0 = 100, y1 = 200, colour = {1, 1, 1}, a0 = 0, a1 = 0.15},
+            {kind = "text", font = font, text = score, size = 64, x = 580, y = 130, colour = {1, 1, 1}, align = "right"},
+            {kind = "text", font = font, text = "BEST RUN", size = 20, x = 580 - wide - 16, y = 130, colour = {1, 1, 1, 0.6}, align = "right"},
+        }, function(ok) reskate.log("score card " .. tostring(ok)) end))
+        assert(P.make("My Routes:thumbs/loop.png", 256, 256, {
+            {kind = "image", picture = "data:maps/park.png", x = 0, y = 0, w = 256, h = 256},
+            {kind = "poly", points = {{40, 200}, {90, 60}, {200, 80}, {210, 190}, {204, 192}, {195, 86}, {94, 67}, {46, 202}}, colour = {1, 0.8, 0, 0.9}},
+        }))
+        reskate.log("scored")
+    )";
+    const std::string folders = R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["files", "files.folders", "console"], "folders": ["My Routes"]})";
+    environment.fake.files["painter/shots/a.jpg"] = "a photo";
+    host.apply({package("painter", {{manifest_file, folders}, {"plugin/main.lua", painter}, {"art/paper.png", "paper"}, {"art/badge.png", "badge"},
+                                    {"fonts/hand.ttf", "a font"}, {"notes.txt", "x"}}),
+                package("scorer", {{manifest_file, folders}, {"plugin/main.lua", scorer}, {"fonts/digits.otf", "a font"}}),
+                package("plain", {{manifest_file, manifest()}, {"art/paper.png", "paper"}, {"fonts/hand.ttf", "a font"}, {"plugin/main.lua", R"(
+        local P = reskate.picture
+        local ok, why = pcall(P.make, "a.png", 8, 8, {})
+        assert(not ok and why:find("files"), why)
+        ok, why = pcall(P.size, "data:shots/a.jpg")
+        assert(not ok and why:find("files"), why)
+        assert(P.text_width("fonts/hand.ttf", "Hello", 20) == 50, "measuring needs no permission")
+        assert(P.size("art/paper.png") == 256, "nor does the size of its own picture")
+        reskate.log("refused")
+    )"}}),
+                script("half", R"(
+        local ok, why = pcall(reskate.picture.make, "My Routes:a.png", 8, 8, {})
+        assert(not ok and why:find("files.folders", 1, true), why)
+        reskate.log("its own folder only")
+    )", R"("files")")});
+    running(host, "painter", environment);
+    check(environment.logged("[painter] painted"), "A plugin composes pictures\n" + environment.all());
+    check(environment.logged("[scorer] scored"), "A plugin composes a score card and a thumbnail\n" + environment.all());
+    check(environment.logged("[plain] refused"), "Writing a picture needs the files permission, measuring does not\n" + environment.all());
+    check(environment.logged("[half] its own folder only"), "A picture in a folder beside the game needs files.folders\n" + environment.all());
+    auto& fake = environment.fake;
+    check(!fake.called("picture plain") && !fake.called("picture half") && !fake.called("no.png") && !fake.called("five.png"),
+          "A picture that was refused never reaches the game");
+    check(!environment.logged("one true"), "Nothing is called back in the call that asked");
+    ticks(host, environment, 1);
+    check(environment.logged("[painter] one true nil") && environment.logged("[painter] four true nil") && environment.logged("[scorer] score card true"),
+          "A tick later each picture's function hears how it went\n" + environment.all());
+
+    using Kind = picture::Step::Kind;
+    const auto same_file = [](const std::filesystem::path& a, const std::filesystem::path& b) { return a.lexically_normal() == b.lexically_normal(); };
+    const auto request = [&](std::string_view path) -> const picture::Request& {
+        const auto found = std::find_if(fake.pictures.begin(), fake.pictures.end(), [&](const auto& one) { return one.path == path; });
+        check(found != fake.pictures.end(), "The game was asked for " + std::string(path));
+        return *found;
+    };
+    const auto& card = request("cards/one.png");
+    check(card.width == 512 && card.height == 512 && card.steps.size() == 8, "The steps reach the game as given, in order");
+    check(card.steps[0].kind == Kind::fill && card.steps[0].colour == picture::Colour{0.1f, 0.2f, 0.3f, 1.0f}, "A fill, opaque when it gives no alpha");
+    check(card.steps[1].kind == Kind::tile && card.steps[1].picture.name == "art/paper.png" && card.steps[1].picture.data.empty() &&
+              same_file(card.steps[1].picture.file, scratch / "mods" / "painter" / "art" / "paper.png") && card.steps[1].texel == 4,
+          "A tiled picture of the package, by its file");
+    check(card.steps[2].kind == Kind::image && card.steps[2].cover && card.steps[2].focus == 0.25f && card.steps[2].alpha == 0.9f &&
+              card.steps[2].picture.data == "shots/a.jpg" && card.steps[2].picture.file.empty(),
+          "A picture of the data folder filling the canvas, by its path there");
+    check(card.steps[3].kind == Kind::image && !card.steps[3].cover && card.steps[3].x == 10 && card.steps[3].y == 20 && card.steps[3].w == 64 &&
+              card.steps[3].h == 32 && card.steps[3].alpha == 1,
+          "A picture in a box");
+    check(card.steps[4].kind == Kind::gradient && card.steps[4].y0 == 300 && card.steps[4].y1 == 512 && card.steps[4].a0 == 0 && card.steps[4].a1 == 0.8f,
+          "A gradient's rows and alphas");
+    const auto& layer = card.steps[5];
+    check(layer.kind == Kind::layer && layer.w == 420 && layer.h == 120 && layer.x == 256 && layer.y == 400 && layer.angle == -0.07f && layer.steps.size() == 3,
+          "A layer's size, middle, angle and steps");
+    check(layer.steps[0].kind == Kind::poly && layer.steps[0].points.size() == 4 && layer.steps[0].points[2] == std::array<float, 2>{410, 120} &&
+              layer.steps[0].colour == picture::Colour{1, 1, 1, 1},
+          "A polygon's points and colour");
+    check(layer.steps[1].kind == Kind::poly && layer.steps[1].picture.name == "art/paper.png" && layer.steps[1].texel == 2 && layer.steps[1].colour.a == 0,
+          "A polygon filled with a picture falls back to nothing when it names no colour");
+    check(layer.steps[2].kind == Kind::text && layer.steps[2].font.name == "fonts/hand.ttf" &&
+              same_file(layer.steps[2].font.file, scratch / "mods" / "painter" / "fonts" / "hand.ttf") && layer.steps[2].text == "Hello" &&
+              layer.steps[2].size == 48 &&
+              layer.steps[2].x == 210 && layer.steps[2].y == 78 && layer.steps[2].align == picture::Align::center,
+          "A text's font, size, place and alignment");
+    check(card.steps[6].kind == Kind::poly && card.steps[6].colour == picture::Colour{1, 0, 0, 0.5f} && card.steps[7].kind == Kind::text &&
+              card.steps[7].align == picture::Align::right,
+          "Polygons and texts go on the canvas too");
+    const auto& full = request("cards/full.png");
+    check(full.steps.size() == 256 && full.steps[255].points.size() == 20000, "A picture at its limits reaches the game whole");
+    check(request("My Routes:cards/four.png").steps.empty(), "A granted folder's path reaches the game with its folder");
+
+    const auto& score = request("cards/score.png");
+    check(score.width == 600 && score.height == 200 && score.steps.size() == 4 && score.steps[1].kind == Kind::gradient &&
+              score.steps[2].align == picture::Align::right && score.steps[2].x == 580 && score.steps[3].x == 580 - 192 - 16 &&
+              score.steps[3].colour.a == 0.6f,
+          "A score card: a number against the right edge and a caption set by its measure");
+    const auto& thumb = request("My Routes:thumbs/loop.png");
+    check(thumb.steps.size() == 2 && thumb.steps[0].picture.data == "maps/park.png" && thumb.steps[1].points.size() == 8,
+          "A map's thumbnail: its picture and a route over it");
+
+    // At most eight are being drawn at once; each is heard of when it is done, not before.
+    fake.pictures_wait = true;
+    for (int round = 0; round < 2; ++round) {
+        environment.now += 1100;
+        for (const char* name : {"a", "b", "c", "d"}) host.run_console("paint " + std::string(name) + std::to_string(round));
+    }
+    environment.now += 1100;
+    host.run_console("paint late");
+    check(environment.logged("asked d1 true nil") && environment.logged("asked late false it draws 8 pictures already"),
+          "A ninth picture waits for one of the eight\n" + environment.all());
+    ticks(host, environment, 2);
+    check(!environment.logged("[painter] a0 true"), "A picture still being drawn is not called back");
+    fake.picture_jobs.back()->done = true;
+    ticks(host, environment, 1);
+    check(environment.logged("[painter] d1 true nil") && !environment.logged("[painter] a0 true"), "The one that is done is, whatever the order");
+    for (const auto& job : fake.picture_jobs) job->done = true;
+    ticks(host, environment, 1);
+    check(environment.logged("[painter] a0 true nil") && environment.logged("[painter] c1 true nil"), "and the rest when they are\n" + environment.all());
+    // One the game could not write says so in its function; one it cannot start, in the call.
+    fake.pictures_wait = false;
+    fake.picture_failure = "the file cannot be written";
+    environment.now += 1100;
+    host.run_console("paint torn");
+    ticks(host, environment, 1);
+    check(environment.logged("[painter] torn false the file cannot be written"), "A picture that could not be written says why\n" + environment.all());
+    fake.picture_failure.clear();
+    fake.picture_refusal = "the folder holds 50000 files already";
+    host.run_console("paint crowded");
+    check(environment.logged("asked crowded false the folder holds 50000 files already"), "One that cannot be started says why at once\n" + environment.all());
+    running(host, "painter", environment);
+}
+
+// Zips that are files: a plugin lists one from its directory and has it unpacked into a folder, off
+// its thread, hearing how it went a tick later. A set of level layouts shipped as one file, a
+// download, a backup put back: nothing here is one plugin's.
+void plugins_list_and_unpack_zip_files() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    auto& fake = environment.fake;
+    const std::string folders = R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["files", "files.folders", "console"], "folders": ["My Routes"]})";
+    const std::string levels = R"(
+        local files, zip = reskate.files, reskate.zip
+        local function said(name)
+            return function(ok, why, count) reskate.log(name .. " " .. tostring(ok) .. " " .. tostring(why) .. " " .. tostring(count)) end
+        end
+        -- A zip of level layouts in the data folder: what it holds, without unpacking it.
+        local entries = assert(zip.list("layouts.zip"))
+        assert(#entries == 3 and entries[1].name == "layouts/bowl.json" and entries[1].size == 1200 and entries[1].packed == 300 and
+               entries[1].crc == 0xCBF43926 and entries[3].name == "readme.txt", "a zip file's list")
+        assert(#assert(zip.list("My Routes:shared/more.zip")) == 1, "a zip of a granted folder")
+        local none, why = zip.list("nothing.zip")
+        assert(none == nil and why == "not found", tostring(why))
+        none, why = zip.list("notes.txt")
+        assert(none == nil and why == "it is not a zip", tostring(why))
+        none, why = zip.list("crowded.zip")
+        assert(none == nil and why == "it holds more than 4096 files", tostring(why))
+        assert(not pcall(zip.list, "../other/a.zip") and not pcall(zip.list) and not pcall(zip.list, "nul.zip") and not pcall(zip.list, "Other:a.zip"),
+               "a zip of its own folders")
+
+        -- One layout out of it, by its name there; and all of it into a folder beside the game, over
+        -- what is there.
+        assert(files.unzip("layouts.zip", "current", said("one"), {only = {"layouts/bowl.json"}}))
+        assert(files.unzip("layouts.zip", "My Routes:shared", said("all"), {overwrite = true}))
+        -- Two at once, and the third is told so (it is not an error: it can be asked again).
+        local ok, because = files.unzip("layouts.zip", "third")
+        assert(ok == false and because == "it unpacks 2 zips already", tostring(because))
+
+        -- What is not a zip to unpack is an error that says what is wrong with it.
+        local function refused(reason, ...)
+            local fine, message = pcall(files.unzip, ...)
+            assert(not fine and message:find(reason, 1, true), reason .. ": " .. tostring(message))
+        end
+        refused("data folder", "../a.zip", "x")
+        refused("data folder", "layouts.zip", "../x")
+        refused("folders", "layouts.zip", "C:/x")
+        refused("device", "layouts.zip", "x/nul")
+        refused("folders", "layouts.zip", "Other:x")
+        refused("function", "layouts.zip", "x", "said")
+        refused("table", "layouts.zip", "x", nil, "all")
+        refused("list of names", "layouts.zip", "x", nil, {only = "layouts/bowl.json"})
+        refused("list of names", "layouts.zip", "x", nil, {only = {1}})
+        refused("1 to 4096 names", "layouts.zip", "x", nil, {only = {}})
+        local many = {}
+        for i = 1, 4097 do many[i] = "f" .. i end
+        refused("1 to 4096 names", "layouts.zip", "x", nil, {only = many})
+        refused("longer than 512", "layouts.zip", "x", nil, {only = {string.rep("a", 513)}})
+
+        reskate.console.command("unpack", "x", function(args)
+            local started, said_why = files.unzip("layouts.zip", args[1], said(args[1]), {overwrite = true})
+            reskate.log("asked " .. args[1] .. " " .. tostring(started) .. " " .. tostring(said_why))
+        end)
+        reskate.log("listed")
+    )";
+    // Two more plugins that unpack, for what all plugins may have going together.
+    const auto other = [&](const std::string& id, const std::string& command) {
+        fake.files[id + "/saves.zip"] = "PK";
+        fake.zips[id + "/saves.zip"] = {{"slot1.sav", 10, 10, 1}};
+        return script(id, R"(
+        reskate.console.command(")" + command + R"(", "x", function(args)
+            local started, why = reskate.files.unzip("saves.zip", args[1], function(ok, because, count)
+                reskate.log(args[1] .. " " .. tostring(ok) .. " " .. tostring(because) .. " " .. tostring(count))
+            end)
+            reskate.log("asked " .. args[1] .. " " .. tostring(started) .. " " .. tostring(why))
+        end)
+    )", R"("files", "console")");
+    };
+    fake.files["levels/layouts.zip"] = "PK";
+    fake.zips["levels/layouts.zip"] = {{"layouts/bowl.json", 1200, 300, 0xCBF43926u}, {"layouts/plaza.json", 900, 250, 2}, {"readme.txt", 40, 40, 3}};
+    fake.files["levels/My Routes:shared/more.zip"] = "PK";
+    fake.zips["levels/My Routes:shared/more.zip"] = {{"extra.json", 5, 5, 4}};
+    fake.files["levels/notes.txt"] = "not a zip";
+    fake.files["levels/crowded.zip"] = "PK";
+    fake.zips["levels/crowded.zip"].resize(4097);
+    host.apply({package("levels", {{manifest_file, folders}, {"plugin/main.lua", levels}}), other("second", "unpack2"), other("third", "unpack3"),
+                script("plain", R"(
+        local ok, why = pcall(reskate.zip.list, "a.zip")
+        assert(not ok and why:find("files"), why)
+        ok, why = pcall(reskate.files.unzip, "a.zip", "x")
+        assert(not ok and why:find("files"), why)
+        assert(reskate.zip.entries("not a zip") == nil, "a zip it holds as bytes needs no permission")
+        reskate.log("refused")
+    )"),
+                script("half", R"(
+        local ok, why = pcall(reskate.files.unzip, "a.zip", "My Routes:x")
+        assert(not ok and why:find("files.folders", 1, true), why)
+        ok, why = pcall(reskate.zip.list, "My Routes:a.zip")
+        assert(not ok and why:find("files.folders", 1, true), why)
+        reskate.log("its own folder only")
+    )", R"("files")")});
+    running(host, "levels", environment);
+    check(environment.logged("[levels] listed"), "A plugin lists and unpacks zip files\n" + environment.all());
+    check(environment.logged("[plain] refused"), "A zip file needs the files permission, a zip held as bytes does not\n" + environment.all());
+    check(environment.logged("[half] its own folder only"), "A zip in a folder beside the game needs files.folders\n" + environment.all());
+    check(fake.called("zip list levels/layouts.zip") && fake.called("zip list levels/My Routes:shared/more.zip"),
+          "The game is asked for a zip's list by its path, a granted folder's with its folder");
+    check(!fake.called("zip list plain") && !fake.called("unzip plain") && !fake.called("unzip half") && !fake.called("to third") && !fake.called("to x "),
+          "What was refused never reaches the game");
+    check(fake.unzips.size() == 2 && fake.unzips[0].zip == "layouts.zip" && fake.unzips[0].folder == "current" && !fake.unzips[0].all &&
+              fake.unzips[0].only == std::vector<std::string>{"layouts/bowl.json"} && !fake.unzips[0].overwrite,
+          "One named file of a zip reaches the game as asked");
+    check(fake.unzips[1].folder == "My Routes:shared" && fake.unzips[1].all && fake.unzips[1].only.empty() && fake.unzips[1].overwrite,
+          "and a whole zip into a granted folder, over what is there");
+    check(!environment.logged("one true"), "Nothing is called back in the call that asked");
+    ticks(host, environment, 1);
+    check(environment.logged("[levels] one true nil 1") && environment.logged("[levels] all true nil 3"),
+          "A tick later each zip's function hears how it went, and how many files\n" + environment.all());
+    check(fake.files.contains("levels/current/layouts/bowl.json") && !fake.files.contains("levels/current/readme.txt") &&
+              fake.files.contains("levels/My Routes:shared/readme.txt"),
+          "The files are where they were asked for");
+
+    // Two for a plugin and four for all of them; each is heard of when it is done, not before.
+    fake.unzips.clear();
+    fake.unzip_jobs.clear();
+    fake.unzips_wait = true;
+    const auto job = [&](std::string_view folder) {
+        for (std::size_t i = 0; i < fake.unzips.size(); ++i)
+            if (fake.unzips[i].folder == folder) return fake.unzip_jobs[i];
+        throw std::runtime_error("no zip is being unpacked into " + std::string(folder));
+    };
+    // (As the thread that unpacked one lets go of it.)
+    const auto let_go = [&](std::string_view folder) {
+        for (std::size_t i = 0; i < fake.unzips.size(); ++i)
+            if (fake.unzips[i].folder == folder) {
+                fake.unzips.erase(fake.unzips.begin() + static_cast<std::ptrdiff_t>(i));
+                fake.unzip_jobs.erase(fake.unzip_jobs.begin() + static_cast<std::ptrdiff_t>(i));
+                return;
+            }
+    };
+    for (const char* name : {"a", "b", "c"}) host.run_console("unpack " + std::string(name));
+    check(environment.logged("asked b true nil") && environment.logged("asked c false it unpacks 2 zips already"),
+          "A plugin's third zip waits for one of its two\n" + environment.all());
+    host.run_console("unpack2 d");
+    host.run_console("unpack2 e");
+    host.run_console("unpack3 f");
+    check(environment.logged("asked e true nil") && environment.logged("asked f false 4 zips are being unpacked already"),
+          "and a fifth for all plugins waits for one of the four\n" + environment.all());
+    ticks(host, environment, 2);
+    check(!environment.logged("[levels] a ") && !environment.logged("[second] d "), "A zip still being unpacked is not called back");
+    job("e")->done = true;
+    ticks(host, environment, 1);
+    check(environment.logged("[second] e true nil 0") && !environment.logged("[second] d "), "The one that is done is, whatever the order");
+    let_go("e");
+    host.run_console("unpack3 f");
+    check(environment.logged("asked f true nil"), "and then there is room for another\n" + environment.all());
+    // One that could not be unpacked says why in its function; one that cannot start, in the call.
+    job("a")->why = "layouts/bowl.json in it is damaged";
+    job("a")->done = true;
+    ticks(host, environment, 1);
+    check(environment.logged("[levels] a false layouts/bowl.json in it is damaged 0"), "A zip that could not be unpacked says why\n" + environment.all());
+    let_go("a");
+    fake.unzip_refusal = "that folder is being unpacked into already";
+    host.run_console("unpack g");
+    check(environment.logged("asked g false that folder is being unpacked into already"), "One that cannot be started says why at once\n" + environment.all());
+    fake.unzip_refusal.clear();
+
+    // A plugin that is loaded again while its zip is unpacked: the unpack is told to stop, and what
+    // it says afterwards reaches nobody.
+    const auto left = job("b");
+    for (const char* name : {"d", "f"}) job(name)->done = true;
+    ticks(host, environment, 1);
+    fake.unzips.clear();
+    fake.unzip_jobs.clear();
+    fake.unzips_wait = false;
+    check(!left->abandoned && zip_file::Job::alive() == 1, "A zip being unpacked goes on while its plugin runs");
+    check(host.reload("levels") == "Plugin levels reloaded.", "The plugin loads again\n" + environment.all());
+    check(left->abandoned.load(), "A plugin that stops tells its unpack to stop");
+    left->done = true;
+    ticks(host, environment, 2);
+    running(host, "levels", environment);
+    check(!environment.logged("[levels] b "), "and is not called with how it went\n" + environment.all());
+}
+
+// A zip packed as the tests need one: stored or deflated files, folders, a file whose CRC is wrong,
+// and one whose directory says it unpacks to more than it does.
+struct Packed {
+    std::string name, data;
+    bool deflate{}, damaged{};
+    std::uint32_t claims{}; // the size it says it unpacks to, when not its data's
+};
+std::string zip_of(const std::vector<Packed>& files) {
+    std::string out, directory;
+    const auto u16 = [](std::string& to, std::size_t value) {
+        to.push_back(static_cast<char>(value & 0xff));
+        to.push_back(static_cast<char>((value >> 8) & 0xff));
+    };
+    const auto u32 = [&](std::string& to, std::size_t value) {
+        u16(to, value & 0xffff);
+        u16(to, (value >> 16) & 0xffff);
+    };
+    for (const auto& file : files) {
+        std::string body = file.data;
+        if (file.deflate) {
+            std::size_t length = 0;
+            void* packed = tdefl_compress_mem_to_heap(file.data.data(), file.data.size(), &length, TDEFL_DEFAULT_MAX_PROBES);
+            check(packed != nullptr, "The test's zip is packed");
+            body.assign(static_cast<const char*>(packed), length);
+            mz_free(packed);
+        }
+        const std::size_t crc = mz_crc32(MZ_CRC32_INIT, reinterpret_cast<const unsigned char*>(file.data.data()), file.data.size()) ^ (file.damaged ? 1u : 0u);
+        const std::size_t method = file.deflate ? 8 : 0, size = file.claims ? file.claims : file.data.size(), offset = out.size();
+        u32(out, 0x04034b50);
+        for (const std::size_t value : {std::size_t{20}, std::size_t{0}, method, std::size_t{0}, std::size_t{0}}) u16(out, value);
+        for (const std::size_t value : {crc, body.size(), size}) u32(out, value);
+        u16(out, file.name.size());
+        u16(out, 0);
+        out += file.name + body;
+        u32(directory, 0x02014b50);
+        for (const std::size_t value : {std::size_t{20}, std::size_t{20}, std::size_t{0}, method, std::size_t{0}, std::size_t{0}}) u16(directory, value);
+        for (const std::size_t value : {crc, body.size(), size}) u32(directory, value);
+        u16(directory, file.name.size());
+        for (int i = 0; i < 4; ++i) u16(directory, 0); // no extra field or comment, disk 0, no attributes
+        u32(directory, file.name.ends_with('/') ? 0x10 : 0);
+        u32(directory, offset);
+        directory += file.name;
+    }
+    const auto start = out.size();
+    out += directory;
+    u32(out, 0x06054b50);
+    for (const std::size_t value : {std::size_t{0}, std::size_t{0}, files.size(), files.size()}) u16(out, value);
+    u32(out, directory.size());
+    u32(out, start);
+    u16(out, 0);
+    return out;
+}
+
+// The reader itself, without a plugin: zips packed here are listed and unpacked on disk, and what is
+// written, and what is refused, is looked at.
+void the_zip_reader_lists_and_unpacks_a_file() {
+    const auto root = scratch / "zips";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    const auto read = [](const std::filesystem::path& file) {
+        std::ifstream in(file, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    const auto files_in = [](const std::filesystem::path& folder) {
+        std::vector<std::string> names;
+        std::error_code error;
+        if (std::filesystem::exists(folder, error))
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(folder))
+                if (entry.is_regular_file()) names.push_back(entry.path().lexically_relative(folder).generic_string());
+        std::sort(names.begin(), names.end());
+        return names;
+    };
+    int zips = 0;
+    const auto zip_file_of = [&](const std::vector<Packed>& files) {
+        const auto file = root / std::format("{}.zip", ++zips);
+        write(file, zip_of(files));
+        return file;
+    };
+    // Unpacks `zip` into the folder `name` under the root, which has room for `room` more files.
+    std::size_t count = 0;
+    const auto unpack = [&](const std::filesystem::path& zip, const std::string& name, zip_file::Request request = {}, std::size_t room = 1000) {
+        request.folder = name;
+        return zip_file::unpack(request, {zip, root, root / name, room}, count);
+    };
+    const auto only = [](std::vector<std::string> names) {
+        zip_file::Request request;
+        request.all = false;
+        request.only = std::move(names);
+        return request;
+    };
+    zip_file::Request over;
+    over.overwrite = true;
+
+    // A zip of stored and deflated files, a folder of its own and an empty file.
+    std::string long_text;
+    for (int i = 0; i < 4000; ++i) long_text += "{\"x\": " + std::to_string(i % 7) + "}, ";
+    const auto good = zip_file_of({{"readme.txt", "hello"}, {"levels/", ""}, {"levels/park/bowl.json", long_text, true}, {"levels/empty.bin", ""}});
+    std::vector<zip_file::Entry> entries;
+    check(zip_file::list(good, entries).empty() && entries.size() == 3, "A zip file's list leaves its folders out");
+    check(entries[0].name == "readme.txt" && entries[0].size == 5 && entries[0].packed == 5 &&
+              entries[0].crc == mz_crc32(MZ_CRC32_INIT, reinterpret_cast<const unsigned char*>("hello"), 5),
+          "A stored file's name, size and CRC");
+    check(entries[1].name == "levels/park/bowl.json" && entries[1].size == long_text.size() && entries[1].packed < long_text.size() / 4 &&
+              entries[2].name == "levels/empty.bin" && entries[2].size == 0,
+          "A deflated file's size unpacked and packed, in the zip's order");
+    check(unpack(good, "a").empty() && count == 3, "A zip unpacks");
+    check(files_in(root / "a") == std::vector<std::string>{"levels/empty.bin", "levels/park/bowl.json", "readme.txt"} && read(root / "a" / "readme.txt") == "hello" &&
+              read(root / "a" / "levels" / "park" / "bowl.json") == long_text && read(root / "a" / "levels" / "empty.bin").empty(),
+          "to its files, each under its own name, and nothing beside them");
+    // A file that is there is an error before anything is written, unless it may be replaced.
+    write(root / "a" / "readme.txt", "mine");
+    std::filesystem::remove(root / "a" / "levels" / "empty.bin");
+    check(unpack(good, "a") == "readme.txt is there already" && count == 0 && read(root / "a" / "readme.txt") == "mine" &&
+              !std::filesystem::exists(root / "a" / "levels" / "empty.bin"),
+          "A file that is there already stops the unpack before it writes anything");
+    check(unpack(good, "a", over).empty() && count == 3 && read(root / "a" / "readme.txt") == "hello" && std::filesystem::exists(root / "a" / "levels" / "empty.bin"),
+          "With overwrite it is replaced");
+    // One named file of it, as a plugin takes one layout out of a set.
+    check(unpack(good, "b", only({"levels/park/bowl.json"})).empty() && count == 1 && files_in(root / "b") == std::vector<std::string>{"levels/park/bowl.json"},
+          "Only the files named are unpacked");
+    check(unpack(good, "c", only({"readme.txt", "levels/none.json"})) == "levels/none.json is not in it" && !std::filesystem::exists(root / "c"),
+          "A name the zip does not hold is an error, and nothing is written");
+    std::filesystem::create_directories(root / "b" / "readme.txt");
+    check(unpack(good, "b", over) == "readme.txt: a folder is there", "A file is not unpacked over a folder");
+    check(unpack(good, "d", {}, 2) == "the folder has room for 2 more files, and these are 3" && !std::filesystem::exists(root / "d"),
+          "A zip of more files than the folder has room for is not unpacked");
+    check(unpack(good, "d", only({"readme.txt"}), 1).empty(), "One that fits is");
+
+    // A name that could leave the folder, or that a file here may not have: nothing is written.
+    for (const char* name : {"../evil.txt", "/evil.txt", "C:/evil.txt", "sub\\evil.txt", "sub/../../evil.txt", "nul.txt", "sub/CON", "./evil.txt", "sub//evil.txt",
+                             "trailing.", "caf\xc3\xa9.txt", "half.unpacking.tmp"}) {
+        const auto bad = zip_file_of({{"fine.txt", "fine"}, {name, "evil"}});
+        check(unpack(bad, "e") == std::string(name) + " in it is not a name a file here may have" && !std::filesystem::exists(root / "e"),
+              std::string("A zip with a name a file may not have writes nothing: ") + name);
+        check(zip_file::list(bad, entries).empty() && entries.size() == 2 && entries[1].name == name, "Its list still says what it holds");
+        // (The files a plugin names are the ones checked, so it can take the rest of such a zip.)
+        check(unpack(bad, "e", only({"fine.txt"})).empty() && read(root / "e" / "fine.txt") == "fine", "The other files of it can be taken by name");
+        check(unpack(bad, "e2", only({name})) == std::string(name) + " in it is not a name a file here may have" && !std::filesystem::exists(root / "e2"),
+              "but never the one with such a name");
+        std::filesystem::remove_all(root / "e");
+    }
+    check(!std::filesystem::exists(scratch / "evil.txt") && !std::filesystem::exists(root / "evil.txt") && !std::filesystem::exists(root / "sub"),
+          "Nothing was written outside the folder");
+    check(unpack(zip_file_of({{std::string(190, 'n') + ".txt", "x"}}), "longer-than-a-path").find("not a name a file here may have") != std::string::npos,
+          "A name too long for a data path is refused");
+    check(unpack(zip_file_of({{"a.txt", "1"}, {"A.TXT", "2"}}), "f") == "A.TXT is in it twice" && !std::filesystem::exists(root / "f"),
+          "Two files that Windows takes for one are refused");
+
+    // A damaged file: the unpack stops, and what it wrote is removed, the folders it made too.
+    const auto torn = zip_file_of({{"first.txt", "one"}, {"deep/second.bin", long_text, true, true}, {"third.txt", "three"}});
+    check(unpack(torn, "g") == "deep/second.bin in it is damaged" && count == 0 && !std::filesystem::exists(root / "g"),
+          "A file that does not match its CRC stops the unpack, and nothing of it stays");
+    write(root / "h" / "first.txt", "old");
+    check(unpack(torn, "h", over) == "deep/second.bin in it is damaged" && files_in(root / "h") == std::vector<std::string>{"first.txt"} &&
+              read(root / "h" / "first.txt") == "old" && !std::filesystem::exists(root / "h" / "deep"),
+          "What was there before a damaged zip is as it was");
+    check(unpack(zip_file_of({{"stored.bin", "abcdef", false, true}}), "g") == "stored.bin in it is damaged", "A stored file is checked too");
+    check(unpack(zip_file_of({{"a", "file"}, {"a/b.txt", "under it"}}), "i") == "a in it is a file and a folder" && !std::filesystem::exists(root / "i"),
+          "A zip that names a file and a folder alike is refused");
+
+    // The caps, by what the zip says of itself.
+    check(unpack(zip_file_of({{"big.bin", "x", true, false, 600u << 20}}), "j") == "big.bin in it is larger than 512 MB", "A file of more than 512 MB");
+    std::vector<Packed> heavy;
+    for (int i = 0; i < 5; ++i) heavy.push_back({std::format("part{}.bin", i), "x", true, false, 500u << 20});
+    check(unpack(zip_file_of(heavy), "j") == "it unpacks to more than 2 GB" && !std::filesystem::exists(root / "j"), "A zip of more than 2 GB in all");
+    std::vector<Packed> crowd;
+    for (int i = 0; i < 4097; ++i) crowd.push_back({std::format("f{}.txt", i), ""});
+    const auto crowded = zip_file_of(crowd);
+    check(zip_file::list(crowded, entries) == "it holds more than 4096 files" && entries.empty() && unpack(crowded, "j") == "it holds more than 4096 files",
+          "A zip of more than 4096 files is neither listed nor unpacked");
+    crowd.pop_back();
+    check(zip_file::list(zip_file_of(crowd), entries).empty() && entries.size() == 4096, "One of 4096 is");
+
+    // What is not a zip.
+    write(root / "text.zip", "hello, this is not a zip at all");
+    check(zip_file::list(root / "text.zip", entries) == "it is not a zip" && unpack(root / "text.zip", "j") == "it is not a zip", "A file that is not a zip");
+    check(zip_file::list(root / "none.zip", entries) == "not found" && unpack(root / "none.zip", "j") == "not found", "A file that is not there");
+    auto cut = zip_of({{"readme.txt", "hello"}});
+    cut.resize(cut.size() - 8);
+    write(root / "cut.zip", cut);
+    check(zip_file::list(root / "cut.zip", entries) == "it is not a zip", "A zip cut short");
+
+    // An unpack that is told to stop writes nothing; and one on a thread of its own says how it went.
+    const std::atomic<bool> stop{true};
+    zip_file::Request all;
+    all.folder = "k";
+    check(zip_file::unpack(all, {good, root, root / "k", 1000}, count, &stop) == "it was stopped" && !std::filesystem::exists(root / "k"),
+          "An unpack that is stopped leaves nothing");
+    const int before = zip_file::Job::alive();
+    {
+        auto job = std::make_shared<zip_file::Job>();
+        check(zip_file::Job::alive() == before + 1, "The zips being unpacked are counted");
+        check(zip_file::unpack_later(all, {good, root, root / "k", 1000}, job).empty(), "An unpack starts on a thread of its own");
+        for (int i = 0; i < 2000 && !job->done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        check(job->done && job->why.empty() && job->count == 3 && read(root / "k" / "levels" / "park" / "bowl.json") == long_text,
+              "and says how it went when it is done: " + job->why);
+        // (The thread lets go of the job a moment after it says it is done.)
+        for (int i = 0; i < 2000 && job.use_count() > 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(zip_file::Job::alive() == before, "and no longer once it is let go of");
+}
+
+#ifdef _WIN32
+// The renderer itself, without a plugin: what it writes is read again and looked at, a pixel at a time.
+void the_picture_renderer_draws_what_it_is_told() {
+    using Kind = picture::Step::Kind;
+    const auto folder = scratch / "pictures";
+    std::filesystem::create_directories(folder);
+    const auto made = [&](const picture::Request& request, const std::string& name) {
+        const auto why = picture::make(request, folder / name);
+        check(why.empty(), name + " is drawn: " + why);
+        check(!std::filesystem::exists(folder / (name + ".tmp")), "Nothing is left beside " + name);
+        std::ifstream in(folder / name, std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        picture::Pixels pixels;
+        check(picture::decode(bytes, pixels) && pixels.width == static_cast<std::uint32_t>(request.width) &&
+                  pixels.height == static_cast<std::uint32_t>(request.height),
+              name + " is a PNG of the size asked for");
+        for (std::size_t i = 3; i < pixels.rgba.size(); i += 4) check(pixels.rgba[i] == 255, name + " is opaque");
+        return pixels;
+    };
+    const auto at = [](const picture::Pixels& pixels, int x, int y) {
+        const auto* p = pixels.rgba.data() + (static_cast<std::size_t>(y) * pixels.width + static_cast<std::size_t>(x)) * 4;
+        return std::array<int, 3>{p[0], p[1], p[2]};
+    };
+    const auto is = [](const std::array<int, 3>& pixel, int r, int g, int b, int slack = 2) {
+        return std::abs(pixel[0] - r) <= slack && std::abs(pixel[1] - g) <= slack && std::abs(pixel[2] - b) <= slack;
+    };
+    const auto fill = [](picture::Colour colour) {
+        picture::Step step;
+        step.kind = Kind::fill;
+        step.colour = colour;
+        return step;
+    };
+    const auto poly = [](std::vector<std::array<float, 2>> points, picture::Colour colour) {
+        picture::Step step;
+        step.kind = Kind::poly;
+        step.points = std::move(points);
+        step.colour = colour;
+        return step;
+    };
+    const auto named = [&](const std::string& name) { return picture::File{name, folder / name, {}}; };
+    const picture::Colour red{1, 0, 0, 1}, green{0, 1, 0, 1}, blue{0, 0, 1, 1}, yellow{1, 1, 0, 1}, white{1, 1, 1, 1}, black{0, 0, 0, 1};
+
+    // A fill, a polygon that goes round twice (a square and a smaller one inside it, one outline), a
+    // triangle whose slanted edge cuts pixels in half, and a layer turned a quarter clockwise.
+    picture::Request shapes;
+    shapes.width = shapes.height = 64;
+    shapes.steps.push_back(fill(blue));
+    shapes.steps.push_back(poly({{8, 8}, {40, 8}, {40, 40}, {8, 40}, {8, 8}, {16, 16}, {32, 16}, {32, 32}, {16, 32}, {16, 16}}, red));
+    shapes.steps.push_back(poly({{48, 8}, {60, 8}, {48, 20}}, red));
+    picture::Step layer;
+    layer.kind = Kind::layer;
+    layer.w = 20;
+    layer.h = 10;
+    layer.x = 32;
+    layer.y = 52;
+    layer.angle = 1.5707963f;
+    layer.steps.push_back(poly({{0, 0}, {20, 0}, {20, 10}, {0, 10}}, green));
+    layer.steps.push_back(poly({{0, 0}, {4, 0}, {4, 10}, {0, 10}}, yellow));
+    shapes.steps.push_back(layer);
+    const auto drawn = made(shapes, "shapes.png");
+    check(is(at(drawn, 50, 50), 0, 0, 255) && is(at(drawn, 2, 2), 0, 0, 255), "Outside every shape the fill shows");
+    check(is(at(drawn, 10, 30), 255, 0, 0) && is(at(drawn, 36, 12), 255, 0, 0) && is(at(drawn, 8, 8), 255, 0, 0) && is(at(drawn, 39, 39), 255, 0, 0),
+          "Inside the polygon its colour does, to its edge");
+    check(is(at(drawn, 24, 24), 0, 0, 255) && is(at(drawn, 17, 30), 0, 0, 255), "Where its outline goes round twice it is not filled: even-odd");
+    check(is(at(drawn, 7, 20), 0, 0, 255) && is(at(drawn, 40, 20), 0, 0, 255), "and nothing past its edge");
+    check(is(at(drawn, 50, 10), 255, 0, 0) && is(at(drawn, 58, 18), 0, 0, 255) && is(at(drawn, 53, 14), 128, 0, 128, 16),
+          "A slanted edge is smoothed: a pixel it halves is half the polygon's colour");
+    check(is(at(drawn, 32, 50), 0, 255, 0) && is(at(drawn, 32, 60), 0, 255, 0) && is(at(drawn, 24, 52), 0, 0, 255) && is(at(drawn, 40, 52), 0, 0, 255),
+          "A layer turned a quarter stands where it lay");
+    check(is(at(drawn, 32, 43), 255, 255, 0) && is(at(drawn, 30, 45), 255, 255, 0), "and clockwise: its left end is at the top");
+
+    // Pictures the renderer made, read again by it: tiled, stretched, and filling a canvas.
+    picture::Request checker;
+    checker.width = checker.height = 2;
+    checker.steps = {fill(white), poly({{0, 0}, {1, 0}, {1, 1}, {0, 1}}, black), poly({{1, 1}, {2, 1}, {2, 2}, {1, 2}}, black)};
+    const auto squares = made(checker, "checker.png");
+    check(is(at(squares, 0, 0), 0, 0, 0) && is(at(squares, 1, 0), 255, 255, 255) && is(at(squares, 0, 1), 255, 255, 255) && is(at(squares, 1, 1), 0, 0, 0),
+          "A polygon on whole pixels fills them and no others");
+    check(picture::size_of(folder / "checker.png") == std::pair<std::uint32_t, std::uint32_t>{2, 2}, "A picture's size is read from its file");
+    write(folder / "notes.png", "not a picture");
+    picture::Pixels none;
+    check(!picture::size_of(folder / "notes.png") && !picture::size_of(folder / "nothing.png") && !picture::decode("not a picture", none),
+          "and what is not a PNG or a JPEG has none");
+
+    picture::Request tiled;
+    tiled.width = tiled.height = 16;
+    picture::Step tile;
+    tile.kind = Kind::tile;
+    tile.picture = named("checker.png");
+    tile.texel = 4;
+    tiled.steps = {fill(red), tile};
+    const auto tiles = made(tiled, "tiled.png");
+    check(is(at(tiles, 1, 1), 0, 0, 0) && is(at(tiles, 3, 3), 0, 0, 0) && is(at(tiles, 5, 1), 255, 255, 255) && is(at(tiles, 5, 5), 0, 0, 0) &&
+              is(at(tiles, 9, 1), 0, 0, 0) && is(at(tiles, 9, 5), 255, 255, 255) && is(at(tiles, 15, 15), 0, 0, 0),
+          "A tiled picture repeats from the top left, four pixels to a texel, the nearest");
+
+    picture::Request stretched;
+    stretched.width = stretched.height = 16;
+    picture::Step image;
+    image.kind = Kind::image;
+    image.picture = named("checker.png");
+    image.w = image.h = 16;
+    stretched.steps = {fill(red), image};
+    const auto smooth = made(stretched, "stretched.png");
+    check(is(at(smooth, 0, 0), 0, 0, 0) && is(at(smooth, 15, 0), 255, 255, 255) && is(at(smooth, 0, 15), 255, 255, 255) && is(at(smooth, 15, 15), 0, 0, 0),
+          "A stretched picture's edge texels reach its edges");
+    check(is(at(smooth, 7, 0), 112, 112, 112, 6) && at(smooth, 5, 0)[0] < at(smooth, 7, 0)[0] && at(smooth, 7, 0)[0] < at(smooth, 9, 0)[0],
+          "and between two texels it is blended");
+    image.x = 4;
+    image.y = 4;
+    image.w = image.h = 8;
+    image.alpha = 0.5f;
+    stretched.steps = {fill(red), image};
+    const auto faded = made(stretched, "faded.png");
+    check(is(at(faded, 2, 2), 255, 0, 0) && is(at(faded, 13, 8), 255, 0, 0) && is(at(faded, 4, 4), 128, 0, 0, 3) && is(at(faded, 11, 4), 255, 128, 128, 3),
+          "A picture in a box is drawn only there, over what is under it by its alpha");
+
+    picture::Request halves;
+    halves.width = 4;
+    halves.height = 2;
+    halves.steps = {fill(red), poly({{2, 0}, {4, 0}, {4, 2}, {2, 2}}, green)};
+    made(halves, "halves.png");
+    picture::Request filled;
+    filled.width = filled.height = 16;
+    picture::Step whole;
+    whole.kind = Kind::image;
+    whole.picture = named("halves.png");
+    whole.cover = true;
+    whole.focus = 0;
+    filled.steps = {fill(blue), whole};
+    check(is(at(made(filled, "left.png"), 8, 8), 255, 0, 0) && is(at(made(filled, "left.png"), 4, 12), 255, 0, 0),
+          "A picture filling the canvas keeps its shape: with its focus at 0 its left shows");
+    filled.steps[1].focus = 1;
+    check(is(at(made(filled, "right.png"), 8, 8), 0, 255, 0) && is(at(made(filled, "right.png"), 12, 4), 0, 255, 0), "and at 1 its right");
+
+    // A picture that is not there draws nothing, and a polygon naming one falls back to its colour.
+    picture::Request absent;
+    absent.width = absent.height = 8;
+    tile.picture = named("nothing.png");
+    auto patch = poly({{0, 0}, {4, 0}, {4, 4}, {0, 4}}, yellow);
+    patch.picture = named("nothing.png");
+    absent.steps = {fill(blue), tile, patch};
+    const auto without = made(absent, "absent.png");
+    check(is(at(without, 6, 6), 0, 0, 255) && is(at(without, 2, 2), 255, 255, 0), "A step whose picture cannot be read draws nothing, or its colour");
+
+    // A gradient: the colour over each row, its alpha going evenly from one end to the other.
+    picture::Request shaded;
+    shaded.width = 8;
+    shaded.height = 200;
+    picture::Step shade;
+    shade.kind = Kind::gradient;
+    shade.colour = white;
+    shade.y0 = 50;
+    shade.y1 = 150;
+    shade.a0 = 0;
+    shade.a1 = 1;
+    shaded.steps = {fill(black), shade};
+    const auto ramp = made(shaded, "shaded.png");
+    check(is(at(ramp, 4, 20), 0, 0, 0) && is(at(ramp, 4, 180), 0, 0, 0) && is(at(ramp, 4, 100), 129, 129, 129, 3) && is(at(ramp, 4, 149), 254, 254, 254, 3) &&
+              is(at(ramp, 4, 50), 1, 1, 1, 2),
+          "A gradient shades its own rows and no others");
+
+    // What is not a request to draw is refused whole.
+    std::string png;
+    picture::Request wrong = shapes;
+    wrong.width = 0;
+    check(!picture::render(wrong, png).empty(), "A picture has a size");
+    wrong = shapes;
+    wrong.steps[3].steps.push_back(layer);
+    check(!picture::render(wrong, png).empty(), "A layer holds no layer");
+    wrong = shapes;
+    wrong.steps[1].points[0][0] = std::numeric_limits<float>::infinity();
+    check(!picture::render(wrong, png).empty(), "A point is finite");
+    check(!picture::make(shapes, folder / "no such folder" / "a.png").empty() && !std::filesystem::exists(folder / "no such folder"),
+          "A picture that cannot be written leaves nothing");
+
+    // Text, in a font Windows reads from a file of ours: where there is one to copy.
+    const std::filesystem::path arial = "C:/Windows/Fonts/arial.ttf";
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(arial, error)) return;
+    std::filesystem::copy_file(arial, folder / "plain.ttf", std::filesystem::copy_options::overwrite_existing);
+    const auto font = folder / "plain.ttf";
+    const auto width = picture::text_width(font, "12,340", 64);
+    const auto doubled = picture::text_width(font, "12,340", 128);
+    check(width && *width > 100 && *width < 400 && doubled && std::abs(*doubled - *width * 2) < 1, "A text has a width, and twice it at twice the size");
+    check(picture::text_width(font, "12,340 12,340", 64).value_or(0) > *width * 2 && picture::text_width(font, "", 64) == 0.0,
+          "A longer text is wider, and none has no width");
+    check(!picture::text_width(folder / "notes.png", "x", 64) && !picture::text_width(folder / "nothing.ttf", "x", 64), "What is not a font measures nothing");
+    picture::Request card;
+    card.width = 600;
+    card.height = 200;
+    picture::Step number;
+    number.kind = Kind::text;
+    number.font = named("plain.ttf");
+    number.text = "12,340";
+    number.size = 64;
+    number.x = 580;
+    number.y = 130;
+    number.colour = white;
+    number.align = picture::Align::right;
+    card.steps = {fill(black), number};
+    const auto bright = [&](const picture::Pixels& pixels, int left, int right) {
+        int count = 0;
+        for (int y = 0; y < 200; ++y)
+            for (int x = std::max(left, 0); x < std::min(right, 600); ++x) count += at(pixels, x, y)[0] > 128;
+        return count;
+    };
+    const int start = 580 - static_cast<int>(*width);
+    const auto right = made(card, "right.png");
+    check(bright(right, start - 2, 582) > 500 && !bright(right, 0, start - 4) && !bright(right, 584, 600), "A text set to the right ends at its x");
+    int lowest = 0;
+    for (int y = 0; y < 200; ++y)
+        if (at(right, 560, y)[0] > 128) lowest = y;
+    check(lowest >= 126 && lowest <= 131, "and its digits stand on its baseline");
+    card.steps[1].align = picture::Align::left;
+    card.steps[1].x = 20;
+    const auto left = made(card, "left-text.png");
+    check(bright(left, 18, 22 + static_cast<int>(*width)) > 500 && !bright(left, 0, 16) && !bright(left, 26 + static_cast<int>(*width), 600),
+          "one set to the left starts there");
+    card.steps[1].align = picture::Align::center;
+    card.steps[1].x = 300;
+    const auto middle = made(card, "middle-text.png");
+    check(bright(middle, 300 - static_cast<int>(*width) / 2 - 2, 300 + static_cast<int>(*width) / 2 + 2) > 500 &&
+              !bright(middle, 0, 300 - static_cast<int>(*width) / 2 - 4) && !bright(middle, 300 + static_cast<int>(*width) / 2 + 4, 600),
+          "and one centred has its middle there");
+    card.steps[1].font = named("nothing.ttf");
+    check(!bright(made(card, "no-font.png"), 0, 600), "A text whose font cannot be read draws nothing");
+}
+
+// A plugin's own font as Windows reads it (plugin_font.h): the metrics its texts are measured by, and
+// the glyphs they are drawn with. Where there is a font file to copy.
+void windows_reads_a_fonts_metrics_and_glyphs() {
+    namespace font = dingosdk::plugins::font;
+    const auto folder = scratch / "fonts";
+    std::filesystem::create_directories(folder);
+    write(folder / "notes.ttf", "not a font at all");
+    check(!font::metrics(folder / "notes.ttf") && !font::metrics(folder / "nothing.ttf") && !font::known_metrics(folder / "notes.ttf"),
+          "What is not a font has no metrics");
+    std::vector<font::Coverage> glyphs;
+    const std::uint32_t capital[] = {'H'};
+    check(!font::rasterise(folder / "notes.ttf", 32, capital, 1022, glyphs) && glyphs.empty(), "and no glyphs");
+    const std::filesystem::path arial = "C:/Windows/Fonts/arial.ttf";
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(arial, error)) return;
+    const auto file = folder / "plain.ttf";
+    std::filesystem::copy_file(arial, file, std::filesystem::copy_options::overwrite_existing);
+    const auto m = font::metrics(file);
+    check(m && m->own && m->size == 1 && m->ascent > 0.6f && m->ascent < 1, "A font's metrics are at size 1, a line's height, its baseline most of the way down");
+    const auto of = [](char c) { return static_cast<std::size_t>(c - 32); };
+    check(!m->lacks[of('H')] && !m->lacks[of(' ')] && m->lacks[127 - 32], "It has its letters and its space, and no glyph for what has none");
+    check(m->advance[of('H')] > 0.5f && m->advance[of('H')] < 0.8f && m->advance[of('i')] < m->advance[of('W')] && m->advance[of(' ')] > 0.1f,
+          "Each character has its own advance");
+    for (char c = '0'; c <= '9'; ++c) check(m->advance[of(c)] == m->advance[of('0')], "and the digits one advance, so a number does not shuffle");
+    const auto& box = m->box[of('H')];
+    check(box[0] > 0 && box[2] < m->advance[of('H')] && box[1] > 0.05f && box[1] < 0.4f && std::abs(box[3] - m->ascent) < 0.005f,
+          "A capital's box is inside its advance and stands on the baseline");
+    check(m->box[of(' ')] == std::array<float, 4>{} && m->box[of('g')][3] > m->ascent + 0.1f && m->box[of('g')][1] > box[1],
+          "A space has no box, and a g starts lower and hangs below the line");
+    check(plugin_ui::has_glyph(*m, 0xe9) && plugin_ui::has_glyph(*m, 0x416) && !plugin_ui::has_glyph(*m, 0xe000) && !plugin_ui::has_glyph(*m, 9) &&
+              std::is_sorted(m->wide.begin(), m->wide.end()) && m->wide.size() > 500,
+          "The characters past ASCII it has are known: accents and Cyrillic, not a private one");
+    check(font::known_metrics(file) == m && font::metrics(file) == m, "A file is read once");
+    float sum = 0;
+    for (const char c : std::string_view("12,340")) sum += m->advance[of(c)] * 64;
+    check(std::abs(plugin_ui::measure(*m, 64, "12,340", 0)[0] - sum) < 0.01f && plugin_ui::measure(*m, 64, "12,340", 0)[1] == 64,
+          "A text is as wide as its characters' advances, with no kerning, and a line high");
+
+    // Its glyphs: grey coverage, each in the box its metrics gave.
+    const std::uint32_t codes[] = {'H', ' ', 0xe000, 'g', 0x416};
+    check(font::rasterise(file, 100, codes, 1022, glyphs) && glyphs.size() == 5, "Glyphs are made for the characters asked for, in their order");
+    using Kind = font::Coverage::Kind;
+    const auto h = glyphs[0];
+    check(h.kind == Kind::drawn && h.code == 'H' && h.grey.size() == static_cast<std::size_t>(h.width) * static_cast<std::size_t>(h.height), "A letter is a box of greys");
+    check(std::abs(static_cast<float>(h.left) - box[0] * 100) < 1.5f && std::abs(static_cast<float>(h.top) - (box[1] - m->ascent) * 100) < 1.5f &&
+              std::abs(static_cast<float>(h.width) - (box[2] - box[0]) * 100) < 2.5f && std::abs(static_cast<float>(h.height) - (box[3] - box[1]) * 100) < 2.5f,
+          std::format("drawn where its metrics said it would be: {} {} {}x{} against {} {} {}x{}", h.left, h.top, h.width, h.height, box[0] * 100,
+                      (box[1] - m->ascent) * 100, (box[2] - box[0]) * 100, (box[3] - box[1]) * 100));
+    const auto inked = std::count_if(h.grey.begin(), h.grey.end(), [](std::uint8_t grey) { return grey > 200; });
+    const auto clear = std::count(h.grey.begin(), h.grey.end(), std::uint8_t{0});
+    check(inked * 5 > static_cast<long long>(h.grey.size()) && clear * 5 > static_cast<long long>(h.grey.size()), "its strokes solid and the space between them clear");
+    check(glyphs[1].kind == Kind::blank && glyphs[1].grey.empty(), "A space has nothing to draw");
+    check(glyphs[2].kind == Kind::missing && glyphs[2].code == 0xe000, "A character the font lacks is missing");
+    check(glyphs[3].kind == Kind::drawn && glyphs[3].top + glyphs[3].height > 10 && glyphs[4].kind == Kind::drawn, "A g hangs below the baseline, and a Cyrillic letter is drawn");
+    check(font::rasterise(file, 100, capital, 20, glyphs) && glyphs.size() == 1 && glyphs[0].kind == Kind::missing, "A glyph too large to keep is missing");
+    check(font::rasterise(file, 50, capital, 1022, glyphs) && std::abs(glyphs[0].height * 2 - h.height) <= 2, "At half the size it is half as tall");
+
+    // The file written again is another font: read again, and measured as that one.
+    const std::filesystem::path mono = "C:/Windows/Fonts/consola.ttf";
+    if (!std::filesystem::is_regular_file(mono, error)) return;
+    std::filesystem::copy_file(mono, file, std::filesystem::copy_options::overwrite_existing);
+    const auto again = font::metrics(file);
+    check(again && again != m && again->advance[of('i')] == again->advance[of('W')] && font::known_metrics(file) == again,
+          "A font file written again is read again");
+}
+#endif
+
+// Web requests with what a plugin that talks to a service needs: its own headers, the other methods,
+// an answer written to a file and gone on with, a longer wait, redirects to its own hosts, the answer's
+// headers, how far a download has come, and giving one up. A leaderboard, a route sharing site, a
+// pack of pictures: nothing here is one plugin's.
+void plugins_make_richer_web_requests() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    const std::string main = R"(
+        local sent = {}
+        local function ask(request)
+            return reskate.http.request(request, function(status, body, err, headers)
+                table.insert(sent, {status = status, body = body, err = err, headers = headers})
+            end)
+        end
+        local upload = ask({url = "https://api.example.com/v1/routes/7", method = "PUT", body = "{}", content_type = "application/json",
+                            headers = {["X-Api-Version"] = "2", Accept = "application/json"}, timeout = 120})
+        local download = ask({url = "https://cdn.example.com/packs/7.zip", to_file = "downloads/7.zip", resume = true, most = 200 * 1048576, follow = true})
+        assert(upload == 1 and download == 2)
+        for _, bad in {
+            {url = "https://api.example.com/x", method = "CONNECT"},
+            {url = "https://api.example.com/x", headers = {Host = "evil.example.org"}},
+            {url = "https://api.example.com/x", headers = {Cookie = "a=b"}},
+            {url = "https://api.example.com/x", headers = {["Proxy-Authorization"] = "x"}},
+            {url = "https://api.example.com/x", headers = {["Bad Name"] = "x"}},
+            {url = "https://api.example.com/x", headers = {Accept = "a\r\nHost: evil"}},
+            {url = "https://api.example.com/x", to_file = "../outside.zip"},
+            {url = "https://api.example.com/x", resume = true},
+            {url = "https://api.example.com/x", most = 64 * 1048576},
+            {url = "https://api.example.com/x", timeout = 0},
+        } do
+            assert(not pcall(ask, bad), "refused: " .. reskate.json.encode(bad))
+        end
+        reskate.console.command("going", "x", function()
+            local p = reskate.http.progress(2)
+            reskate.log(p and string.format("going %d of %d", p.received, p.total) or "not going")
+            assert(reskate.http.progress(99) == nil)
+            reskate.http.cancel(2)
+            reskate.http.cancel(99)
+        end)
+        reskate.console.command("answers", "x", function()
+            for _, a in sent do reskate.log(string.format("answer %d %q %s etag %s", a.status, a.body, tostring(a.err), tostring(a.headers.etag))) end
+        end)
+    )";
+    host.apply({package("client", {{manifest_file, R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["net.http", "files", "console"],
+                                                     "domains": ["api.example.com", "cdn.example.com"]})"}, {"plugin/main.lua", main}}),
+                package("fileless", {{manifest_file, R"({"api": 1, "entry": "plugin/main.lua", "permissions": ["net.http"], "domains": ["api.example.com"]})"},
+                                     {"plugin/main.lua", R"(
+        local ok, why = pcall(reskate.http.request, {url = "https://api.example.com/x", to_file = "x.bin"}, function() end)
+        assert(not ok and why:find("files"), why)
+        reskate.log("no file")
+    )"}})});
+    running(host, "client", environment);
+    check(environment.logged("[fileless] no file"), "An answer goes to a file only with the files permission\n" + environment.all());
+    check(environment.requests.size() == 2, "The requests it may make are made\n" + environment.all());
+    const auto& upload = environment.requests[0];
+    check(upload.method == "PUT" && upload.body == "{}" && upload.timeout_ms == 120000 && upload.headers.size() == 2 && upload.to_file.empty() &&
+              upload.most == (1u << 20) && !upload.follow && upload.domains.empty(),
+          "A request carries its method, its headers and its wait");
+    const bool versioned = std::any_of(upload.headers.begin(), upload.headers.end(), [](const auto& h) { return h.first == "X-Api-Version" && h.second == "2"; });
+    check(versioned, "its headers as it wrote them");
+    const auto& download = environment.requests[1];
+    check(download.to_file == std::filesystem::path("data") / "client" / "downloads/7.zip" && download.resume && download.follow &&
+              download.most == 200ull * 1048576 && download.domains == std::vector<std::string>{"api.example.com", "cdn.example.com"},
+          "An answer goes to a file of its data folder, and redirects only to its own hosts");
+    environment.http_going[2] = {1500, 4000};
+    host.run_console("going");
+    check(environment.logged("[client] going 1500 of 4000") && environment.http_cancelled == std::vector<std::uint64_t>{2},
+          "It reads how far a download has come and gives up its own only\n" + environment.all());
+    environment.responses.push_back({1, "client", 200, "saved", {}, {{"etag", "\"v7\""}, {"content-type", "application/json"}}});
+    environment.responses.push_back({2, "client", 0, {}, "it was given up", {}});
+    ticks(host, environment, 1);
+    host.run_console("answers");
+    check(environment.logged("[client] answer 200 \"saved\" nil etag \"v7\"") && environment.logged("[client] answer 0 \"\" it was given up etag nil"),
+          "An answer comes with its headers\n" + environment.all());
+}
+
+void plugins_draw_the_games_map() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    const std::string main = R"(
+        reskate.on("draw", function(d)
+            local map = reskate.world.map()
+            reskate.log(map and string.format("map %d %d, %d x %d", map.centre.x, map.centre.z, map.size.x, map.size.z) or "no map")
+            d:game_map(vector.create(10, 20, 0), vector.create(210, 220, 0), {centre = vector.create(5, 1, -7), range = 60, heading = 0.5, colour = 0xffffffc0})
+            d:game_map(vector.create(0, 0, 0), vector.create(100, 100, 0), {centre = vector.create(0, 0, 0), range = 2000})
+            assert(not pcall(d.game_map, d, vector.create(0, 0, 0), vector.create(1, 1, 0), {centre = vector.create(0, 0, 0)}), "a range")
+            assert(not pcall(d.game_map, d, vector.create(0, 0, 0), vector.create(1, 1, 0), {centre = vector.create(0, 0, 0), range = 3}), "5 metres at least")
+            assert(not pcall(d.game_map, d, vector.create(0, 0, 0), vector.create(1, 1, 0), {centre = vector.create(0, 0, 0), range = 2001}), "2000 at most")
+            assert(not pcall(d.game_map, d, vector.create(0, 0, 0), vector.create(1, 1, 0), {range = 60}), "a centre")
+            assert(not pcall(d.game_map, d, vector.create(0, 0, 0), vector.create(1, 1, 0)), "its options")
+            reskate.log("drew")
+        end)
+    )";
+    host.apply({package("radar", {{manifest_file, manifest(R"("overlay")")}, {"plugin/main.lua", main}}),
+                package("blind", {{manifest_file, manifest(R"("console")")}, {"plugin/main.lua", R"(
+        local ok, why = pcall(reskate.world.map)
+        reskate.log(ok and "read the map" or tostring(why))
+    )"}})});
+    ticks(host, environment, 1);
+    running(host, "radar", environment);
+    check(environment.logged("[radar] no map") && environment.logged("[radar] drew"), "A level with no map has none, and drawing it is no error\n" + environment.all());
+    check(environment.layers.size() == 1 && environment.layers[0].shapes.size() == 2, "The map is drawn as a shape\n" + environment.all());
+    if (environment.layers.size() == 1 && environment.layers[0].shapes.size() == 2) {
+        const auto& map = environment.layers[0].shapes[0];
+        check(map.kind == plugin_ui::Shape::Kind::game_map && map.points.size() == 3 && map.points[0][0] == 10 && map.points[1][1] == 220 &&
+                  map.points[2][0] == 5 && map.points[2][2] == -7 && map.radius == 60 && map.turn == 0.5f && map.style.colour == 0xc0ffffff,
+              "in its box, about a place in the world, so many metres to its side, turned and tinted");
+        check(environment.layers[0].shapes[1].turn == 0 && environment.layers[0].shapes[1].radius == 2000, "unturned when no heading is given");
+    }
+    check(environment.logged("[blind]") && !environment.logged("[blind] read the map") && environment.all().find("\"overlay\"") != std::string::npos,
+          "A plugin without the overlay permission is not told the map\n" + environment.all());
+    environment.fake.the_map = Game::MapArea{{300, 0, 1444}, {2206, 0, 1241}};
+    ticks(host, environment, 1);
+    check(environment.logged("[radar] map 300 1444, 2206 x 1241"), "Its middle and size, where the level has one\n" + environment.all());
+}
+
+// A copy of the local skater, drawn somewhere else, with "skater.copy".
+void plugins_show_a_skater_copy() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    const std::string main = R"(
+        assert(not reskate.skater.copy_shown())
+        assert(reskate.skater.copy({position = vector.create(1, -70, -5)}))
+        assert(reskate.skater.copy_shown())
+        assert(reskate.skater.copy({position = vector.create(1, -70, -5), board = true}))
+        assert(not pcall(reskate.skater.copy, {position = "here"}), "a position is a vector")
+        assert(not pcall(reskate.skater.copy, {position = vector.create(0, 0, 0), board = 1}), "board is true or false")
+        assert(reskate.skater.copy(nil))
+        assert(not reskate.skater.copy_shown())
+        reskate.log("copied")
+    )";
+    host.apply({package("booth", {{manifest_file, manifest(R"("skater.copy")")}, {"plugin/main.lua", main}})});
+    ticks(host, environment, 1);
+    running(host, "booth", environment);
+    check(environment.logged("[booth] copied"), "A plugin shows a copy of the skater\n" + environment.all());
+    check(game.called("copy booth at 1 -70 -5 board false") && game.called("copy booth at 1 -70 -5 board true") && game.called("copy booth gone"),
+          "The copy is placed, with its board or not, and let go\n" + environment.all());
+    host.apply({package("sneaky", {{manifest_file, manifest(R"("skater.read")")}, {"plugin/main.lua", R"(
+        reskate.log(tostring(pcall(reskate.skater.copy, {position = vector.create(0, 0, 0)})) .. " " .. tostring(pcall(reskate.skater.copy_shown)))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[sneaky] false false"), "skater.copy is needed\n" + environment.all());
+}
+
+// The game's own set pieces: a light rig or a backdrop prefab, placed with "world.sets".
+void plugins_place_set_pieces() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    const std::string main = R"(
+        local rig = "lighting/prefabs/character/pf_lightrig_cas_character"
+        assert(reskate.entities.piece(1, rig, {position = vector.create(1, 2, 3)}))
+        assert(reskate.entities.piece_ready(1) and not reskate.entities.piece_ready(2))
+        local ok, why = reskate.entities.piece(2, "gameplay/store/prefab_store", {position = vector.create(0, 0, 0)})
+        assert(ok == false and string.find(why, "light rigs", 1, true), "only the game's lights and backdrops: " .. tostring(why))
+        assert(not pcall(reskate.entities.piece, 0, rig, {position = vector.create(0, 0, 0)}), "ids start at 1")
+        assert(not pcall(reskate.entities.piece, 3, rig, {position = vector.create(0 / 0, 0, 0)}), "a finite position")
+        reskate.entities.piece_remove(1)
+        reskate.log("lit")
+    )";
+    host.apply({package("studio", {{manifest_file, manifest(R"("world.sets")")}, {"plugin/main.lua", main}})});
+    ticks(host, environment, 1);
+    running(host, "studio", environment);
+    check(environment.logged("[studio] lit"), "A plugin places a set piece\n" + environment.all());
+    check(game.called("piece studio 1 lighting/prefabs/character/pf_lightrig_cas_character at 1 2 3") && game.called("piece remove studio 1"),
+          "The piece is placed and taken away\n" + environment.all());
+    host.apply({});
+    check(game.called("entities clear studio"), "A plugin's set pieces go with it, with its objects\n" + environment.all());
+    // Without the permission, refused: world.entities is not enough.
+    host.apply({package("props", {{manifest_file, manifest(R"("world.entities")")}, {"plugin/main.lua", R"(
+        reskate.log(tostring(pcall(reskate.entities.piece, 1, "lighting/prefabs/character/pf_lightrig_cas_character", {position = vector.create(0, 0, 0)})) .. " " ..
+                    tostring(pcall(reskate.entities.piece_remove, 1)) .. " " .. tostring(pcall(reskate.entities.piece_ready, 1)))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[props] false false false"), "world.sets is needed\n" + environment.all());
 }
 
 void plugins_place_world_entities() {
@@ -3133,8 +6663,519 @@ void plugins_show_a_viewmodel() {
     check(game.viewmodeler.empty(), "Given up when its plugin stops\n" + environment.all());
 }
 
+// A flip mode's speed: flip tricks in the air turned slower or faster for a moment, 1 or nothing to let go.
+void plugins_set_the_flip_speed() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    host.apply({package("flipper", {{manifest_file, manifest(R"("skater.control")")}, {"plugin/main.lua", R"(
+        assert(reskate.skater.flip_speed(0.3) and reskate.skater.flip_speed(2) and reskate.skater.flip_speed() and reskate.skater.flip_speed(1))
+        assert(reskate.skater.fly(vector.create(3, -4.5, 9)) and reskate.skater.fly(), "the held skater flown, and let go of")
+        assert(not pcall(reskate.skater.fly, vector.create(0, -151, 0)), "150 m/s an axis")
+        assert(reskate.skater.held() == true, "the skater is held")
+        assert(not pcall(reskate.skater.fly, vector.create(0 / 0, 0, 0)), "a number")
+        assert(not pcall(reskate.skater.flip_speed, 0.01) and not pcall(reskate.skater.flip_speed, 11), "0.05 to 10")
+        assert(not pcall(reskate.skater.flip_speed, 0 / 0), "a number")
+        reskate.log("flipped")
+    )"}})});
+    ticks(host, environment, 1);
+    running(host, "flipper", environment);
+    check(environment.logged("[flipper] flipped"), "flip_speed takes 0.05 to 10\n" + environment.all());
+    check(game.called("flip speed flipper 0.30") && game.called("flip speed flipper 2.00") && game.called("flip speed flipper 1.00"),
+          "A slower flip, a faster one, and let go\n" + environment.all());
+    check(game.called("fly flipper 3.0 -4.5 9.0") && game.called("fly flipper none"), "The held skater flown, and let go of\n" + environment.all());
+    // Without skater.control, not.
+    host.apply({package("sneaky", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
+        reskate.log(tostring(pcall(reskate.skater.flip_speed, 0.5)))
+        reskate.log("fly " .. tostring(pcall(reskate.skater.fly, vector.create(0, 1, 0))))
+        reskate.log("held " .. tostring(pcall(reskate.skater.held)))
+        reskate.log("skydive " .. tostring(pcall(reskate.skater.skydive)))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[sneaky] false"), "skater.control is needed\n" + environment.all());
+    check(!game.called("flip speed sneaky 0.50"), "Nothing reached the game");
+    check(environment.logged("[sneaky] held false"), "Asking whether the skater is held needs skater.control\n" + environment.all());
+    check(environment.logged("[sneaky] fly false") && !game.called("fly sneaky 0.0 1.0 0.0"), "Flying the skater needs skater.control too\n" + environment.all());
+    check(environment.logged("[sneaky] skydive false") && !game.called("skydive"), "And so does the game's skydive\n" + environment.all());
+}
+
 // What a camera mode needs (the Filmer): an arm that reaches, where the hand is, cruise control, the
 // mouse, and the right stick and stick clicks kept from the game.
+
+void plugins_write_normalized_controllers() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("writer", R"(
+        local p = {left_x = -1, left_y = 0.25, right_x = 1, right_y = -0.5,
+            left_trigger = 0.3, right_trigger = 1, buttons = {a = true, rb = true, b = false}}
+        assert(reskate.input.write(p, "playstation"))
+        assert(not pcall(reskate.input.write, {left_x = 1.1}))
+        assert(not pcall(reskate.input.write, {right_trigger = -0.1}))
+        assert(not pcall(reskate.input.write, {left_y = 0/0}))
+        assert(not pcall(reskate.input.write, {right_x = math.huge}))
+        assert(not pcall(reskate.input.write, {left_x = "1"}))
+        assert(not pcall(reskate.input.write, {buttons = {a = 1}}))
+        assert(not pcall(reskate.input.write, p, 0.5))
+        assert(not pcall(reskate.input.write, p, 4))
+        assert(not pcall(reskate.input.write, p, "all"))
+    )", R"("input.write")")});
+    running(host, "writer", environment);
+    const auto pad = environment.fake.written_pad;
+    check(pad && pad->left_x == -1 && pad->right_y == -0.5f && pad->buttons == 0x1200 &&
+        environment.fake.written_controller == 4, "normalized pad reaches the selected controller");
+    host.apply({script("reader", R"(
+        local ok, why = pcall(reskate.input.write, {})
+        assert(not ok and why:find('input.write'), "reading input does not grant writing")
+    )", R"("input")")});
+    running(host, "reader", environment);
+    host.apply({script("release", "assert(reskate.input.write(nil, 2))", R"("input.write")")});
+    running(host, "release", environment);
+    check(!environment.fake.written_pad && environment.fake.written_controller == 2, "nil releases the caller's output");
+
+    using namespace dingosdk::input;
+    PadOutputs outputs;
+    PadOutput value{}; value.right_y = -20000; value.buttons = 0x1000;
+    check(outputs.write("one", 0, value, 1000).empty(), "first writer owns slot");
+    check(!outputs.write("two", 0, value, 1001).empty(), "another writer cannot steal a live slot");
+    check(outputs.write("two", 1, value, 1001).empty(), "slots are independent");
+    outputs.write("two", 0, std::nullopt, 1002);
+    check(outputs.read(0, 1099, true)->right_y == -20000, "another writer cannot release it");
+    check(!outputs.read(0, 1100, true), "expires exactly at 100 ms");
+    check(outputs.write("two", 0, value, 1101).empty(), "an expired slot can be claimed");
+    check(!outputs.read(0, 1102, false), "UI ownership discards output");
+    check(!outputs.read(0, 1103, true) && !outputs.read(1, 1103, true), "no stale output after UI closes");
+    outputs.write("one", 4, value, 1200); outputs.release("one");
+    check(!outputs.read(4, 1201, true), "stop releases native pads too");
+}
+
+void controller_reports_preserve_non_controls() {
+    using namespace dingosdk;
+    for (int variant = 0; variant < 5; ++variant) {
+        const auto kind = variant < 2 ? PlayStationPad::dualsense : PlayStationPad::dualshock4;
+        const bool bluetooth = variant == 1 || variant == 3 || variant == 4;
+        std::array<std::uint8_t,78> bytes{}; bytes.fill(0x5a);
+        bytes[0] = variant == 1 ? 0x31 : variant == 3 ? 0x11 : 0x01;
+        const auto before = bytes;
+        PlayStationGamepad pad{0xf3f9, 200, 10, -32768, 32767, 16000, -12000};
+        check(replace_playstation_report(kind, bluetooth, bytes.data(), bytes.size(), pad), "a valid report is replaced");
+        const auto after = parse_playstation_report(kind, bluetooth, bytes.data(), bytes.size());
+        check(after && after->buttons == pad.buttons && after->left_trigger == 200 && after->right_trigger == 10 &&
+            after->left_x == -32768 && std::abs(static_cast<int>(after->left_y) - 32767) <= 1 &&
+            std::abs(static_cast<int>(after->right_x) - 16000) <= 129 &&
+            std::abs(static_cast<int>(after->right_y) + 12000) <= 129, "all controls round trip within HID precision");
+        const unsigned sticks = variant == 1 ? 2 : variant == 3 ? 3 : 1;
+        const bool sense = variant < 2;
+        const unsigned face = sense ? sticks + 7 : sticks + 4;
+        const unsigned triggers = sense ? sticks + 4 : sticks + 7;
+        for (unsigned i = 0; i < bytes.size(); ++i) {
+            const bool control = (i >= sticks && i < sticks + 4) || i == face || i == face + 1 || i == triggers || i == triggers + 1;
+            if (!control) check(bytes[i] == before[i], "system, sequence, touch and sensor bytes stay untouched");
+        }
+        check(!replace_playstation_report(kind, bluetooth, bytes.data(), bytes.size(), *after), "unchanged controls do not rewrite a report");
+        pad.left_trigger = 1; pad.right_trigger = 0;
+        replace_playstation_report(kind, bluetooth, bytes.data(), bytes.size(), pad);
+        check((bytes[face + 1] & 0x0c) == 0, "low triggers clear their digital bits");
+    }
+    // The current host reads padded DS4 Bluetooth reports and can apply a
+    // menu-preview hold after a plugin replacement. Keep both paths composable.
+    std::array<std::uint8_t, dualshock4_bluetooth_read_length> padded{}; padded.fill(0x5a); padded[0] = 0x11;
+    const auto padding_before = padded;
+    const PlayStationGamepad replacement{0x1000, 200, 0, -32768, 16000, 12000, -8000};
+    check(replace_playstation_report(PlayStationPad::dualshock4, true, padded.data(), padded.size(), replacement) &&
+          refresh_playstation_bluetooth_crc(padded.data(), padded.size()), "replacement reaches a padded DS4 Bluetooth report with a fresh CRC");
+    for (std::size_t i = playstation_bluetooth_report_length; i < padded.size(); ++i)
+        check(padded[i] == padding_before[i], "Windows report padding is retained");
+    check(set_playstation_stick(PlayStationPad::dualshock4, true, padded.data(), padded.size(), 0, 16000),
+          "upstream menu preview can override its one stick after a replacement");
+    const auto combined = parse_playstation_report(PlayStationPad::dualshock4, true, padded.data(), padded.size());
+    check(combined && combined->buttons == replacement.buttons && combined->right_trigger == 0 &&
+          std::abs(static_cast<int>(combined->left_x) - 16000) <= 258 &&
+          std::abs(static_cast<int>(combined->right_x) - replacement.right_x) <= 129,
+          "menu preview preserves the replacement's other controls");
+    std::array<std::uint8_t,2> short_report{0x31, 0}; const auto before = short_report;
+    check(!replace_playstation_report(PlayStationPad::dualsense, true, short_report.data(), short_report.size(), {}) && short_report == before,
+        "truncated reports stay untouched");
+}
+
+#ifdef _WIN32
+void animation_values_require_occupied_typed_local_pages() {
+    namespace av = dingosdk::animation_values;
+    namespace layout = av::layout;
+    alignas(8) std::array<std::uint8_t, 0x700> core{};
+    alignas(8) std::array<std::uint8_t, 0x80> provider{}, model{};
+    alignas(8) std::array<std::uint8_t, 0x500> graph{};
+    alignas(8) std::array<std::uint8_t, 0x120> node{};
+    alignas(8) std::array<std::uint8_t, 0x740> page{};
+    const auto address = [](const auto& v) { return reinterpret_cast<std::uintptr_t>(v.data()); };
+    const auto put = [](auto& bytes, std::size_t offset, auto value) { std::memcpy(bytes.data() + offset, &value, sizeof(value)); };
+    const std::uintptr_t base = 0x140000000;
+    put(core, layout::provider, address(provider)); put(core, layout::model, address(model));
+    put(provider, layout::output, address(graph)); put(graph, 0, address(node));
+    put(node, layout::type, base + layout::float_type); put(node, layout::key, std::uint32_t{0x04004000});
+    const std::string name = "Animation/Dingo/Float.Physics.Example";
+    std::memcpy(node.data() + layout::float_name, name.c_str(), name.size() + 1);
+    put(model, layout::pages, address(page)); put(page, 4, 0.5f);
+    check(av::read(base, address(core)).empty(), "descriptor defaults are never read");
+    put(page, layout::occupied, std::uint32_t{1 << 4});
+    auto values = av::read(base, address(core));
+    check(values.size() == 1 && values.at(name).number == 0.5 && av::writable(name, values.at(name)), "occupied typed physics output is available");
+    put(provider, layout::output, std::uintptr_t{}); put(provider, layout::input, address(graph));
+    values = av::read(base, address(core));
+    check(values.size() == 1 && !av::writable(name, values.at(name)), "animation inputs are read-only");
+    put(page, 4, std::numeric_limits<float>::infinity());
+    check(av::read(base, address(core)).empty(), "non-finite native values are refused");
+    put(page, 4, 0.5f); put(node, layout::type, std::uintptr_t{});
+    check(av::read(base, address(core)).empty(), "wrong descriptor types are refused");
+}
+// The values the rider's graph does not list: their descriptors are found in a block of memory by their type, kept by
+// name, and read like a listed one once the game has bound them.
+void animation_values_are_found_in_memory_by_their_descriptors() {
+    namespace av = dingosdk::animation_values;
+    namespace layout = av::layout;
+    alignas(8) std::array<std::uint8_t, 0x700> core{};
+    alignas(8) std::array<std::uint8_t, 0x100> model{};
+    alignas(8) std::array<std::uint8_t, 0x740> page{};
+    alignas(8) std::array<std::uint8_t, 0x1000> block{}; // a piece of the game's memory: three descriptors and a look-alike
+    const auto address = [](const auto& v) { return reinterpret_cast<std::uintptr_t>(v.data()); };
+    const auto put = [](auto& bytes, std::size_t offset, auto value) { std::memcpy(bytes.data() + offset, &value, sizeof(value)); };
+    const std::uintptr_t base = 0x140000000;
+    const auto descriptor = [&](std::size_t at, std::uintptr_t type, std::uintptr_t secondary, std::size_t name_at, const std::string& name,
+                                std::uint32_t key) {
+        put(block, at + layout::type, base + type);
+        if (secondary) put(block, at + layout::secondary_type, base + secondary);
+        put(block, at + layout::key, key);
+        std::memcpy(block.data() + at + name_at, name.c_str(), name.size() + 1);
+    };
+    const std::string manual = "Animation/Dingo/Enum.Intent.Manual", phase = "Animation/Dingo/Float.Anim.TrickPhase",
+                      grinding = "Animation/Dingo/Bool.State.Is.GrindInto";
+    descriptor(0x100, layout::enum_type, layout::enum_secondary, layout::bool_name, manual, 0x04008001);  // page 1, place 8
+    descriptor(0x300, layout::float_type, 0, layout::float_name, phase, 0x0400c001);                      // page 1, place 12
+    descriptor(0x500, layout::bool_type, layout::bool_secondary, layout::bool_name, grinding, 0);         // not bound yet
+    descriptor(0x700, layout::bool_type, layout::bool_secondary, layout::bool_name, "Sound/Dingo/Bool.NotOurs", 0x01010001);
+    put(block, 0x900, base + layout::bool_type); // the type's word with nothing of a descriptor round it
+    put(core, layout::model, address(model));
+    put(model, layout::pages + sizeof(std::uintptr_t), address(page));
+    put(page, 8, std::int32_t{2});
+    put(page, 12, 0.25f);
+
+    av::Found found;
+    found.add_block(base, address(block), block.size());
+    check(found.descriptors.size() == 3 && found.knows(manual) && found.knows(phase) && found.knows(grinding),
+          "the three descriptors are found by their type and kept by name; what only looks like one is not");
+    check(!found.read(base, address(core), manual), "a value the rider's page does not hold is not read");
+    put(page, layout::occupied, std::uint32_t{(1u << 8) | (1u << 12)});
+    const auto intent = found.read(base, address(core), manual);
+    const auto turned = found.read(base, address(core), phase);
+    check(intent && intent->number == 2 && !intent->boolean && !intent->real, "a choice is read from the rider's page");
+    check(turned && turned->number == 0.25 && turned->real, "a number is read from the rider's page");
+    check(!found.read(base, address(core), grinding), "a descriptor the game has not bound has no value");
+    put(block, 0x500 + layout::key, std::uint32_t{0x01010001}); // the game binds it: page 1, place 16
+    put(page, 16, std::uint8_t{1});
+    put(page, layout::occupied, std::uint32_t{(1u << 8) | (1u << 12) | (1u << 16)});
+    const auto into = found.read(base, address(core), grinding);
+    check(into && into->boolean && into->number == 1, "once bound it reads, without another search");
+    // The memory is used again for something else (its level went): no value from it.
+    put(block, 0x100 + layout::type, std::uintptr_t{});
+    check(!found.read(base, address(core), manual), "a descriptor that is no longer one is not read");
+    // A second descriptor of the same name, the bound one: the first that reads is the value.
+    descriptor(0xb00, layout::enum_type, layout::enum_secondary, layout::bool_name, manual, 0x04008001);
+    found.add_block(base, address(block), block.size());
+    check(found.read(base, address(core), manual).has_value(), "another descriptor of the name is read in its place");
+    // A key naming a page the rider cannot have.
+    put(block, 0xb00 + layout::key, std::uint32_t{0x04008fff});
+    check(!found.read(base, address(core), manual), "a key past the rider's pages is refused");
+
+    // When a search runs: three seconds into a level, fifteen seconds apart, four a level, and anew on the next level.
+    av::SearchRule rule;
+    check(rule.new_level("levels/a", 1000) && !rule.new_level("levels/a", 1500), "a new level is seen once");
+    check(!rule.due(true, false, 2000), "not before the level is in");
+    check(!rule.due(false, false, 5000), "not while nothing asked for is missing");
+    check(!rule.due(true, true, 5000), "not while a search runs");
+    check(rule.due(true, false, 5000) && !rule.due(true, false, 6000) && rule.due(true, false, 20000), "fifteen seconds apart");
+    check(rule.due(true, false, 40000) && rule.due(true, false, 60000) && !rule.due(true, false, 90000), "four searches a level");
+    check(rule.new_level("levels/b", 100000) && !rule.due(true, false, 102000) && rule.due(true, false, 103000), "and again on the next level");
+}
+#endif
+
+void plugins_read_flip_state() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("missing_flip", R"(
+        assert(reskate.skater.flip_state() == nil, "no local state is not a false underflip")
+    )", R"("skater.read")")});
+    running(host, "missing_flip", environment);
+
+    environment.fake.flip_state_result = Game::FlipState{2, false, true, std::nullopt};
+    host.apply({script("known_flip", R"(
+        local f = reskate.skater.flip_state()
+        assert(f.trick == 2 and f.underflip_anim == false and f.underflip_state == true)
+        assert(f.underflip_window == nil, "an unavailable flag is not false")
+        local count = 0
+        for key in pairs(f) do
+            assert(key == "trick" or key == "underflip_anim" or key == "underflip_state")
+            count = count + 1
+        end
+        assert(count == 3, "only public values, never native addresses")
+    )", R"("skater.read")")});
+    running(host, "known_flip", environment);
+
+    environment.fake.flip_state_result = Game::FlipState{0, true, false, false};
+    host.apply({script("idle_flip", R"(
+        local f = reskate.skater.flip_state()
+        assert(f.trick == 0 and f.underflip_anim == true)
+        assert(f.underflip_state == false and f.underflip_window == false)
+    )", R"("skater.read")")});
+    running(host, "idle_flip", environment);
+
+    environment.fake.flip_state_result = Game::FlipState{2, std::nullopt, std::nullopt, std::nullopt};
+    host.apply({script("unknown_flags", R"(
+        local f = reskate.skater.flip_state()
+        assert(f.trick == 2 and f.underflip_anim == nil and f.underflip_state == nil and f.underflip_window == nil)
+    )", R"("skater.read")")});
+    running(host, "unknown_flags", environment);
+
+    const auto reads = environment.fake.flip_state_reads;
+    host.apply({script("denied_flip", R"(
+        assert(not pcall(reskate.skater.flip_state), "skater.read is required")
+    )")});
+    running(host, "denied_flip", environment);
+    check(environment.fake.flip_state_reads == reads, "permission denial happens before reading native state");
+}
+
+void plugins_read_frames_and_hold_gameplay_options() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("observations", R"(
+        assert(reskate.settings.gameplay("example") == true)
+        assert(reskate.settings.gameplay("absent") == nil)
+        assert(reskate.settings.hold_gameplay("example", false))
+        assert(reskate.settings.hold_gameplay("example", nil))
+        assert(not reskate.settings.hold_gameplay("absent", true))
+        assert(not pcall(reskate.settings.hold_gameplay, "example", 1))
+        assert(not pcall(reskate.settings.gameplay, ""))
+        assert(reskate.skater.rail_target().targeting)
+        assert(reskate.skater.select_rail_target(2, true))
+        assert(reskate.skater.select_rail_target(nil))
+        assert(not pcall(reskate.skater.select_rail_target, -1))
+        assert(not pcall(reskate.skater.select_rail_target, 7))
+        assert(not pcall(reskate.skater.select_rail_target, 1.5))
+        assert(not pcall(reskate.skater.select_rail_target, 0/0))
+        assert(not pcall(reskate.skater.select_rail_target, 2, 1))
+        local f = reskate.skater.frame()
+        assert(f.serial == 42 and f.mirrored and not f.fakie and f.forward.z == 1)
+        local a = reskate.skater.animation_values()
+        assert(a["Animation/Dingo/Bool.Anim.DoingTrick"].value == true)
+        assert(a["Animation/Dingo/Float.Physics.Example"].output)
+        -- By name: a pump meter reads whether the player pumps, a value the rider's graph does not list.
+        local named = reskate.skater.animation_values({"Animation/Dingo/Bool.Intent.Pumping", "Animation/Dingo/Enum.Intent.Manual",
+            "Animation/Dingo/Bool.Anim.DoingTrick", "Animation/Dingo/Bool.NoSuchValue"})
+        assert(named["Animation/Dingo/Bool.Intent.Pumping"].value == true)
+        assert(named["Animation/Dingo/Bool.Intent.Pumping"].output == nil, "whether an unlisted value is an output is not known")
+        assert(named["Animation/Dingo/Enum.Intent.Manual"].value == 2)
+        assert(named["Animation/Dingo/Bool.Anim.DoingTrick"].output == false)
+        assert(named["Animation/Dingo/Bool.NoSuchValue"] == nil, "a name the game does not have is left out")
+        assert(not pcall(reskate.skater.animation_values, "Animation/Dingo/Bool.Intent.Pumping"))
+        assert(not pcall(reskate.skater.animation_values, {}))
+        assert(not pcall(reskate.skater.animation_values, {1}))
+        assert(not pcall(reskate.skater.animation_values, {""}))
+        assert(not pcall(reskate.skater.animation_values, {string.rep("a", 121)}))
+        local many = {}
+        for i = 1, 65 do many[i] = "Animation/Dingo/Bool.Value" .. i end
+        assert(not pcall(reskate.skater.animation_values, many))
+        assert(reskate.skater.set_animation_value("Animation/Dingo/Float.Physics.Example", 1.6))
+        assert(not reskate.skater.set_animation_value("unknown", 1))
+        assert(not pcall(reskate.skater.set_animation_value, "example", 0/0))
+        assert(not pcall(reskate.skater.set_animation_value, "example", math.huge))
+        assert(not pcall(reskate.skater.set_animation_value, "example", "1"))
+        reskate.input.gamepad(2)
+        assert(not pcall(reskate.input.gamepad, 4))
+        assert(not pcall(reskate.input.gamepad, 0.5))
+    )", R"("settings.read", "settings.write", "skater.read", "skater.animation", "skater.control", "input")")});
+    running(host, "observations", environment);
+    check(environment.fake.read_controller == 2, "physical pad selection reaches the game");
+    check(environment.fake.animation_names_asked.size() == 4 && environment.fake.animation_names_asked[1] == "Animation/Dingo/Enum.Intent.Manual",
+          "the names asked for reach the game");
+    host.apply({script("denied", R"(
+        assert(not pcall(reskate.settings.gameplay, "example"))
+        assert(not pcall(reskate.settings.hold_gameplay, "example", false))
+        assert(not pcall(reskate.skater.rail_target))
+        assert(not pcall(reskate.skater.select_rail_target, 2))
+        assert(not pcall(reskate.skater.frame))
+        assert(not pcall(reskate.skater.animation_values))
+        assert(not pcall(reskate.skater.animation_values, {"Animation/Dingo/Bool.Intent.Pumping"}))
+        assert(not pcall(reskate.skater.set_animation_value, "example", 1))
+    )")});
+    running(host, "denied", environment);
+    dingosdk::input::GameplayOptions options;
+    check(options.observe("example", true, 1000, false), "observe the player's preference");
+    check(options.hold("one", "example", false, 1001).empty(), "hold an observed option");
+    check(!options.observe("example", true, 1002, false), "hold affects gameplay");
+    check(options.observe("example", true, 1002, true), "settings UI keeps the player's preference");
+    check(options.get("example") == true, "reading returns the saved preference");
+    check(!options.hold("two", "example", false, 1003).empty(), "another owner cannot steal the option");
+    options.hold("two", "example", std::nullopt, 1004);
+    check(!options.observe("example", true, 1005, false), "another owner cannot release it");
+    check(options.observe("example", true, 1301, false), "holds expire at 300 ms");
+    check(!options.hold("one", "unknown", true, 1400).empty(), "unknown options cannot be created");
+    options.hold("one", "example", false, 1400); options.release("one");
+    check(options.observe("example", true, 1401, false), "stop releases preferences");
+}
+
+// A compiled shader container as a compiler writes one: "DXBC", a hash (zero: not signed), its size, then one part of
+// shader code whose first word is the program's kind and version (pixel shaders are kind 0).
+std::string shader_container(std::string_view code, std::uint32_t version, bool signed_hash = true) {
+    std::string bytes = "DXBC";
+    const auto word = [&](std::uint32_t value) { bytes.append(reinterpret_cast<const char*>(&value), 4); };
+    for (int i = 0; i < 4; ++i) word(signed_hash ? 0x1234567u + static_cast<std::uint32_t>(i) : 0);
+    word(1);  // the container's version
+    word(0);  // its size, below
+    word(1);  // one part
+    word(36); // at 36
+    bytes += code;
+    word(8);  // the part's size: its program header
+    word(version);
+    word(0);
+    const auto size = static_cast<std::uint32_t>(bytes.size());
+    std::memcpy(bytes.data() + 24, &size, 4);
+    return bytes;
+}
+
+void screen_shader_files_are_checked() {
+    using namespace dingosdk::screen_shader;
+    Kind kind{};
+    check(check_file("shaders/look.hlsl", "float4 main() : SV_Target { return 1; }", kind).empty() && kind == Kind::hlsl, "HLSL source is taken");
+    check(check_file("shaders/LOOK.HLSL", "x", kind).empty(), "an extension in capitals too");
+    check(!check_file("shaders/look.hlsl", "", kind).empty(), "not an empty one");
+    check(!check_file("shaders/look.hlsl", std::string("a\0b", 3), kind).empty(), "source is text");
+    check(!check_file("shaders/look.hlsl", std::string(most_source_bytes + 1, 'x'), kind).empty(), "at most 256 KB of source");
+    check(!check_file("shaders/look.txt", "x", kind).empty(), "only .hlsl, .cso, .dxbc or .dxil");
+    check(check_file("shaders/look.dxil", shader_container("DXIL", 0x00000060), kind).empty() && kind == Kind::dxil, "signed DXIL, a pixel shader");
+    check(check_file("shaders/look.cso", shader_container("SHEX", 0x00000050), kind).empty() && kind == Kind::dxbc, "DXBC, a pixel shader");
+    check(check_file("shaders/look.dxil", shader_container("DXIL", 0x00010060), kind).find("not a pixel shader") != std::string::npos,
+          "a vertex shader is refused");
+    check(check_file("shaders/look.dxil", shader_container("DXIL", 0x00000060, false), kind).find("not signed") != std::string::npos,
+          "unsigned DXIL is refused");
+    check(!check_file("shaders/look.cso", shader_container("RDEF", 0x00000050), kind).empty(), "a container with no shader code is refused");
+    auto short_one = shader_container("DXIL", 0x00000060);
+    short_one.pop_back();
+    check(!check_file("shaders/look.dxil", short_one, kind).empty(), "a container whose size is not the file's is refused");
+    check(!check_file("shaders/look.dxil", "not a shader at all, but long enough to be read", kind).empty(), "not a container");
+    auto past = shader_container("DXIL", 0x00000060);
+    const std::uint32_t beyond = 4096; // (not "far": a Windows macro)
+    std::memcpy(past.data() + 32, &beyond, 4);
+    check(!check_file("shaders/look.dxil", past, kind).empty(), "a part past the file's end is refused");
+}
+
+// reskate.screen.shader: the plugin's file read from its package and checked, its values given, nil ending it; refused
+// without "screen.shader".
+void plugins_run_a_screen_shader() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    const std::map<std::string, std::string> files{
+        {manifest_file, manifest(R"("screen.shader")")},
+        {"shaders/tint.hlsl", "float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return reskate_frame.Sample(reskate_linear, uv) * reskate_values[0]; }"},
+        {"shaders/slow.hlsl", "float4 main() : SV_Target { return 0; }"},
+        {"shaders/tint.dxil", shader_container("DXIL", 0x00000060)},
+        {"shaders/vertex.dxil", shader_container("DXIL", 0x00010060)},
+        {"shaders/notes.txt", "not a shader"},
+        {"plugin/main.lua", R"(
+        local values = {}
+        for i = 1, 48 do values[i] = i / 4 end
+        assert(reskate.screen.shader("shaders/tint.hlsl", values))
+        assert(reskate.screen.shader("shaders/tint.dxil", {0.5}))
+        assert(reskate.screen.shader("shaders/tint.hlsl"))
+        assert(reskate.screen.shader(nil))
+        local ok, why = reskate.screen.shader("shaders/slow.hlsl")
+        assert(ok == false and why:find("on the GPU"), tostring(why))
+        local too_many = {}
+        for i = 1, 49 do too_many[i] = 0 end
+        assert(not pcall(reskate.screen.shader, "shaders/tint.hlsl", too_many), "at most 48 values")
+        assert(not pcall(reskate.screen.shader, "shaders/tint.hlsl", {"half"}), "values are numbers")
+        assert(not pcall(reskate.screen.shader, "shaders/tint.hlsl", {0 / 0}), "values are finite")
+        assert(not pcall(reskate.screen.shader, "shaders/vertex.dxil"), "a pixel shader")
+        assert(not pcall(reskate.screen.shader, "shaders/notes.txt"), "a shader file")
+        assert(not pcall(reskate.screen.shader, "shaders/missing.hlsl"), "a file in the package")
+        assert(not pcall(reskate.screen.shader, "../outside.hlsl"), "inside the package")
+        reskate.log("shaded")
+    )"}};
+    host.apply({package("shader", files)});
+    ticks(host, environment, 1);
+    running(host, "shader", environment);
+    check(environment.logged("[shader] shaded"), "A screen shader's calls work\n" + environment.all());
+    const auto hlsl_size = files.at("shaders/tint.hlsl").size(), dxil_size = files.at("shaders/tint.dxil").size();
+    check(game.called(std::format("shader shader shaders/tint.hlsl 0 {} 0.25 0.50 12.00", hlsl_size)),
+          "HLSL reaches the game with its 48 values\n" + environment.all());
+    check(game.called(std::format("shader shader shaders/tint.dxil 2 {} 0.50 0.00 0.00", dxil_size)),
+          "DXIL reaches the game as DXIL, values not given are 0\n" + environment.all());
+    check(game.called("shader shader none"), "nil ends it");
+    check(!game.called("shaders/vertex.dxil") && !game.called("shaders/notes.txt"), "files that are not screen shaders never reach the game");
+    // It needs its permission: "overlay" is not enough.
+    host.apply({package("sneaky", {{manifest_file, manifest(R"("overlay")")}, {"shaders/tint.hlsl", files.at("shaders/tint.hlsl")}, {"plugin/main.lua", R"(
+        reskate.log("shader " .. tostring(pcall(reskate.screen.shader, "shaders/tint.hlsl")) .. " " .. tostring(pcall(reskate.screen.shader, nil)))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[sneaky] shader false false"), "screen.shader is needed\n" + environment.all());
+    check(!game.called("shader sneaky"), "Nothing of a plugin without it reaches the game");
+}
+
+// reskate.world.shader: the plugin's file checked as a screen shader's is, its values and heights, its data as a buffer
+// of float4s, its anchor and its cost; refused without "world.shader" ("screen.shader" is not enough).
+void plugins_run_a_world_shader() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    Host host(environment, Side::client);
+    const std::map<std::string, std::string> files{
+        {manifest_file, manifest(R"("world.shader")")},
+        {"shaders/tint.hlsl", "float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return reskate_picture.Sample(reskate_point, uv); }"},
+        {"shaders/tint.dxil", shader_container("DXIL", 0x00000060)},
+        {"shaders/vertex.dxil", shader_container("DXIL", 0x00010060)},
+        {"plugin/main.lua", R"(
+        local values = {}
+        for i = 1, 48 do values[i] = i / 2 end
+        assert(reskate.world.shader("shaders/tint.hlsl", {values = values, heights = true}))
+        assert(reskate.world.shader("shaders/tint.dxil"))
+        local data = buffer.create(32)
+        buffer.writef32(data, 0, 1.5)
+        assert(reskate.world.shader_data(data))
+        assert(reskate.world.shader_data(nil))
+        reskate.world.shader_anchor(vector.create(1, 2, 3))
+        reskate.world.shader_anchor(nil)
+        assert(reskate.world.shader_cost() == 4.5)
+        assert(reskate.world.shader_clock() == 123.25)
+        assert(not pcall(reskate.world.shader_data, buffer.create(20)), "whole float4s")
+        assert(not pcall(reskate.world.shader_data, buffer.create(65536 + 16)), "at most 64 KB")
+        assert(not pcall(reskate.world.shader_data, "not a buffer"), "a buffer")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {heights = "yes"}), "heights is true or false")
+        assert(not pcall(reskate.world.shader, "shaders/tint.hlsl", {values = {"a"}}), "values are numbers")
+        assert(not pcall(reskate.world.shader, "shaders/vertex.dxil"), "a pixel shader")
+        assert(not pcall(reskate.world.shader_anchor, "here"), "an anchor is a position")
+        assert(reskate.world.shader(nil))
+        reskate.log("snowed")
+    )"}};
+    host.apply({package("world", files)});
+    ticks(host, environment, 1);
+    running(host, "world", environment);
+    check(environment.logged("[world] snowed"), "A world shader's calls work\n" + environment.all());
+    check(game.called(std::format("world world shaders/tint.hlsl 0 {} true 0.50 24.00", files.at("shaders/tint.hlsl").size())),
+          "HLSL reaches the game with its values and the heights asked for\n" + environment.all());
+    check(game.called(std::format("world world shaders/tint.dxil 2 {} false 0.00 0.00", files.at("shaders/tint.dxil").size())),
+          "DXIL reaches the game as DXIL, with no heights unless asked\n" + environment.all());
+    check(game.called("world data world 32 1.50") && game.called("world data world none"), "Its data as float4s, and none");
+    check(game.called("world anchor world 1.0 2.0 3.0") && game.called("world anchor world none"), "Its anchor, and none");
+    check(game.called("world world none"), "nil ends it");
+    check(!game.called("world data world 20") && !game.called("shaders/vertex.dxil"), "Data and files that are not right never reach the game");
+    host.apply({package("sneaky", {{manifest_file, manifest(R"("screen.shader")")}, {"shaders/tint.hlsl", files.at("shaders/tint.hlsl")}, {"plugin/main.lua", R"(
+        reskate.log("world " .. tostring(pcall(reskate.world.shader, "shaders/tint.hlsl")) .. " " .. tostring(pcall(reskate.world.shader_data, nil)) .. " " ..
+            tostring(pcall(reskate.world.shader_anchor, nil)) .. " " .. tostring(pcall(reskate.world.shader_cost)) .. " " ..
+            tostring(pcall(reskate.world.shader_clock)))
+    )"}})});
+    ticks(host, environment, 1);
+    check(environment.logged("[sneaky] world false false false false false"), "world.shader is needed\n" + environment.all());
+    check(!game.called("world sneaky") && !game.called("world data sneaky") && !game.called("world anchor sneaky"),
+          "Nothing of a plugin without it reaches the game");
+}
+
 void plugins_reach_cruise_and_read_the_mouse() {
     TestEnvironment environment;
     auto& game = environment.fake;
@@ -3154,15 +7195,41 @@ void plugins_reach_cruise_and_read_the_mouse() {
         assert(not pcall(reskate.skater.set_velocity, vector.create(0, 101, 0)), "100 m/s an axis")
         assert(not pcall(reskate.skater.cruise, 0.5) and not pcall(reskate.skater.cruise, 31), "1 to 30 m/s")
         local m = reskate.input.mouse()
+        -- A digit's name is its key, not a key code: "1" is the 1 key, 1 the left mouse button.
+        assert(reskate.input.key("1") == true and reskate.input.key(1) == false and reskate.input.key(0x31) == true and reskate.input.key("A") == false)
+        -- (Held: the pointer kept in the window while the plugin reads the mouse.)
+        assert(reskate.input.mouse({hold = true}) and not pcall(reskate.input.mouse, {hold = 1}), "hold is true or false")
         assert(m and m.x == 3 and m.y == -2 and m.wheel == 1, "the mouse")
         assert(reskate.input.hide({right_stick = true, right_stick_click = true}))
+        -- Buttons kept from the game by name; Start never is.
+        assert(reskate.input.hide({buttons = {"y", "b"}}))
+        assert(not pcall(reskate.input.hide, {buttons = {"start"}}), "Start always reaches the game")
+        assert(not pcall(reskate.input.hide, {buttons = "y"}), "buttons is a list")
+        assert(reskate.input.hide({right_stick = true, right_stick_click = true}))
+        -- Keys kept from the game: the mouse's buttons are keys too, Escape never is.
+        reskate.input.game_keys({"R", "LeftMouse", "RightMouse", "MiddleMouse"})
+        assert(not pcall(reskate.input.game_keys, {"R", "Escape"}), "Escape always reaches the game")
+        reskate.input.game_keys(nil)
         assert(reskate.screen.look({bend = 0.8, fov = 110, bars = true, hood = true, grade = true, grain = true, age = 0.35, iris = true,
             rolling = 2, text = {"#rec", "0:00:02", nil, "4:05 PM", "OCT.20 2026"}}))
         assert(reskate.screen.slap() and reskate.screen.look(nil))
         assert(not pcall(reskate.screen.look, {bend = 2}), "a bend is 0 to 1")
+        -- Soft towards the edges, by itself or with the rest.
+        assert(reskate.screen.look({edge_blur = 0.7}) and reskate.screen.look({edge_blur = 0.5, edge_start = 0.25, hood = true}))
+        assert(not pcall(reskate.screen.look, {edge_blur = 1.5}), "an edge blur is 0 to 1")
+        -- The picture by its brightness alone, between two colours: whatever the plugin makes of it.
+        assert(reskate.screen.look({tone = {}}) and reskate.screen.look({tone = {dark = 0x000033, bright = 0xff8000, curve = 1.4, noise = 0.3}, hood = true}))
+        assert(not pcall(reskate.screen.look, {tone = {dark = "black"}}), "a colour is a number")
+        assert(not pcall(reskate.screen.look, {tone = {bright = 0x1000000}}), "0xRRGGBB")
+        assert(not pcall(reskate.screen.look, {tone = {curve = 9}}), "a curve is 0.2 to 5")
+        assert(not pcall(reskate.screen.look, {tone = {noise = 2}}), "a noise is 0 to 1")
+        assert(not pcall(reskate.screen.look, {edge_blur = 0.5, edge_start = 1}), "it starts short of the corners")
         assert(not pcall(reskate.screen.look, {text = {"far too long a line"}}), "12 characters")
         assert(not pcall(reskate.screen.look, {text = {"{}"}}), "the camcorder's characters")
         assert(not pcall(reskate.screen.look, {text = {"a", "b", "c", "d", "e", "f"}}), "5 lines")
+        assert(reskate.screen.look({grade = true, grain = true, strengths = {grade = 0.6, grain = 0.25, smear = 0}}))
+        assert(not pcall(reskate.screen.look, {grade = true, strengths = {grade = 1.5}}), "a strength is 0 to 1")
+        assert(not pcall(reskate.screen.look, {strengths = {hood = "half"}}), "a strength is a number")
         reskate.log("filmed")
     )";
     host.apply({package("filmer", {{manifest_file, manifest(R"("skater.animation", "skater.read", "skater.control", "input", "overlay")")}, {"plugin/main.lua", main}})});
@@ -3175,9 +7242,14 @@ void plugins_reach_cruise_and_read_the_mouse() {
     check(game.called("cruise filmer 8.0 true") && game.called("cruise filmer 0.0 false"), "Cruise control on and off");
     check(game.called("velocity filmer 1.0 5.0 -2.0") && game.called("velocity filmer 0.0 3.0 0.0 add"), "A velocity set, and one added");
     check(game.called("hide filmer false false false stick true false true"), "The right stick and its click kept from the game");
+    check(game.called("hide filmer false false false buttons a000"), "Y and B kept from the game");
     check(game.called("look filmer 0.80 110 0.35 truetruetruefalsefalsetruefalsefalsefalsefalsetrue 2.0 [#REC|0:00:02||4:05 PM|OCT.20 2026]") &&
               game.called("slap filmer") && game.called("look filmer none"),
           "A camcorder look on the screen, its text in capitals, a slap, and off\n" + environment.all());
+    check(game.called("look edge filmer 0.70 0.45") && game.called("look edge filmer 0.50 0.25"),
+          "A look soft towards its edges reaches the game, from 0.45 of the way out when not said" + std::string(1, 10) + environment.all());
+    check(game.called("look strengths filmer 1.00 1.00 0.60 1.00 1.00 0.25 1.00 1.00 0.00"),
+          "A look's effects at part strength reach the game, 1 for those not given\n" + environment.all());
     // Each needs its permission.
     host.apply({package("sneaky", {{manifest_file, manifest()}, {"plugin/main.lua", R"(
         reskate.log(tostring(pcall(reskate.skater.reach, {at = vector.create(0, 0, 0)})) .. " " .. tostring(pcall(reskate.skater.hand)) .. " " ..
@@ -3202,11 +7274,24 @@ void plugins_carry_and_take_a_step_in_the_camera_cycle() {
             grip = {rotation = {0.5, -0.5, 0.5, 0.5}, offset = vector.create(0.12, 0.04, -0.03)}, crouch = 0.22, hunch = 1.0, turn = 0.5,
             step = 0.5, step_phase = 1.25, still = true, push_straightens = true, weight = 0.75, shown = "others"}))
         assert(reskate.skater.carry({hand = "left", at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}}))
+        assert(reskate.skater.carry({at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, both = true, support = vector.create(0.02, -0.05, 0.1)}))
+        assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, support = vector.create(0, 0.5, 0)}),
+            "a support is at most 0.3 m each way")
+        assert(reskate.skater.carry({at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, exact = true, look_at = vector.create(0, 1.2, -0.1)}))
+        assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, look_at = vector.create(0, 9, 0)}),
+            "a look_at is within 3 m")
         assert(reskate.skater.carry(nil))
         assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0)}), "a carry needs a rotation")
         assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, crouch = 1}), "a crouch is 0 to 0.6 m")
         assert(not pcall(reskate.skater.carry, {at = vector.create(0, 1, 0), rotation = {0, 0, 0, 1}, shown = "them"}), "shown is everyone, others or me")
         assert(reskate.skater.pose({[48] = {scale = 0}}, 1, {shown = "me"}))
+        -- A pose for the others beside it, in the same tick: a whole body for the others, the arms for me.
+        assert(reskate.skater.pose({[47] = {angles = vector.create(0, 90, 0)}}, 1, {shown = "others"}))
+        assert(reskate.skater.pose_others({[276] = {angles = vector.create(0, 90, 0)}}), "the call of its own for it")
+        assert(not pcall(reskate.skater.pose_others, {[1] = {scale = 0}}), "the same joints as pose takes")
+        -- The game's animation held still under a pose.
+        assert(reskate.skater.pose({[48] = {scale = 0}}, 1, {still = true}))
+        assert(not pcall(reskate.skater.pose, {[48] = {scale = 0}}, 1, {still = "yes"}), "still is true or false")
         assert(reskate.skater.reach({at = vector.create(1, 2, 3), shown = "others"}))
         assert(reskate.camera.cycle("ready") and reskate.camera.cycle("active") and reskate.camera.cycle(nil))
         assert(not pcall(reskate.camera.cycle, "on"), "ready or active")
@@ -3231,8 +7316,12 @@ void plugins_carry_and_take_a_step_in_the_camera_cycle() {
               game.called("carry filmer left 0.0 1.0 0.0 front 0.00 grip false w 1.00 crouch 0.00 hunch 0.00 turn 0.00 step 0.00 everyone") &&
               game.called("carry filmer none"),
           "Carried in both hands for the others, in one, and let go\n" + environment.all());
+    check(game.called("carry support filmer 0.02 -0.05 0.10"), "The other hand moved where it takes the item\n" + environment.all());
+    check(game.called("carry held filmer exact look 0.0 1.2 -0.1"), "Held where asked, the face on it\n" + environment.all());
     check(game.called("pose filmer 1.00 me 48:0.00,0.00,0.00,1.00x0.00") && game.called("reach filmer right 1.0 2.0 3.0 false 1.00 others"),
           "A pose only you see, a reach only the others see\n" + environment.all());
+    check(game.called("pose filmer 1.00 others 47:0.00,0.71,0.00,0.71x1.00"), "And a pose only the others see, asked for beside it\n" + environment.all());
+    check(game.called("pose filmer 1.00 others 276:0.00,0.71,0.00,0.71x1.00"), "By the call of its own as well\n" + environment.all());
     check(game.called("cycle filmer ready") && game.called("cycle filmer active") && game.called("cycle filmer out"), "In the cycle, on, and out");
     check(game.called("nametags filmer off") && game.called("nametags filmer on"), "The nametags held off and given back");
     check(game.called("board hide filmer 2 everyone"), "The board hidden from everyone");
@@ -3278,13 +7367,53 @@ void plugins_read_joints_and_tune_physics() {
         assert(reskate.skater.pose(nil))
         assert(not pcall(reskate.skater.pose, {[1] = {scale = 0}}), "the skater's placement")
         assert(not pcall(reskate.skater.pose, {head = {scale = 11}}), "scale 0 to 10")
+        assert(reskate.skater.pose({head = {scale = vector.create(1, 2, 0.5)}}, 0.25), "a scale for each axis")
+        assert(not pcall(reskate.skater.pose, {head = {scale = vector.create(1, 11, 1)}}), "0 to 10 on each axis")
+        assert(not pcall(reskate.skater.pose, {head = {scale = "big"}}), "a number or a vector")
         assert(not pcall(reskate.skater.pose, {head = {}}, 2), "weight 0 to 1")
         assert(not pcall(reskate.skater.pose, {head = {}, [103] = {}}), "a joint once")
         local many = {}
-        for j = 2, 129 do many[j] = {scale = 1} end
-        assert(reskate.skater.pose(many), "128 joints")
-        many[130] = {scale = 1}
-        assert(not pcall(reskate.skater.pose, many), "at most 128 joints")
+        for j = 2, 394 do many[j] = {scale = 1} end
+        assert(reskate.skater.pose(many), "every joint that can be posed")
+        assert(reskate.skater.pose(nil))
+        -- A scale that is set, not multiplied: with a place, and on its own.
+        assert(reskate.skater.pose({head = {place = {position = vector.create(0, 0.1, 0), scale = 2}}, [44] = {place = {scale = vector.create(1, 2, 3)}}}))
+        assert(not pcall(reskate.skater.pose, {head = {place = {scale = 11}}}), "a place's scale is 0 to 10")
+        assert(not pcall(reskate.skater.pose, {head = {place = {scale = vector.create(1, -1, 1)}}}), "on each axis")
+        -- The whole pose as the game animated it, and a whole pose set: a photo mode holds the skater as he
+        -- stood, his head turned to the camera.
+        local pose = reskate.skater.read_pose()
+        assert(pose and buffer.len(pose) == 395 * 40, "395 joints of 40 bytes")
+        assert(math.abs(buffer.readf32(pose, 7 * 40 + 28) - 0.07) < 1e-6 and buffer.readf32(pose, 7 * 40) == 1 and buffer.readf32(pose, 7 * 40 + 24) == 1)
+        buffer.writef32(pose, 7 * 40 + 12, 0)  -- joint 7: turned half round about y, twice as tall, a little higher
+        buffer.writef32(pose, 7 * 40 + 16, 2)  -- (a rotation of any length is brought to 1)
+        buffer.writef32(pose, 7 * 40 + 20, 0)
+        buffer.writef32(pose, 7 * 40 + 24, 0)
+        buffer.writef32(pose, 7 * 40 + 4, 2)
+        buffer.writef32(pose, 7 * 40 + 32, 0.5)
+        assert(reskate.skater.pose(pose, 0.75, {shown = "me"}))
+        -- The pose as it went to the screen, after the game's body physics: how far the physics lifted the
+        -- hips since the animation, for a plugin that shows it; and the pose a delta is worked out against.
+        local drawn = reskate.skater.read_pose("drawn")
+        assert(drawn and buffer.len(drawn) == 395 * 40, "the drawn pose is 395 joints too")
+        assert(math.abs(buffer.readf32(drawn, 7 * 40 + 32) - buffer.readf32(reskate.skater.read_pose("animated"), 7 * 40 + 32) - 0.05) < 1e-6,
+            "the hips stand 5 cm higher drawn than animated")
+        assert(not pcall(reskate.skater.read_pose, "tomorrow"), "animated or drawn")
+        local short = buffer.create(3 * 40)
+        for j = 0, 2 do buffer.writef32(short, j * 40 + 24, 1) end
+        assert(reskate.skater.pose(short), "a pose of the first joints only")
+        assert(not pcall(reskate.skater.pose, buffer.create(41)), "40 bytes a joint")
+        assert(not pcall(reskate.skater.pose, buffer.create(396 * 40)), "at most 395 joints")
+        assert(not pcall(reskate.skater.pose, buffer.create(10 * 40)), "a rotation of no length")
+        local broken = reskate.skater.read_pose()
+        buffer.writef32(broken, 9 * 40 + 28, 0 / 0)
+        assert(not pcall(reskate.skater.pose, broken), "a number that is not finite")
+        buffer.writef32(broken, 9 * 40 + 28, 101)
+        assert(not pcall(reskate.skater.pose, broken), "within 100 m of its parent")
+        buffer.writef32(broken, 9 * 40 + 28, 0)
+        buffer.writef32(broken, 9 * 40, 11)
+        assert(not pcall(reskate.skater.pose, broken), "a scale of 0 to 10")
+        assert(reskate.skater.pose(nil))
         -- Set to a place: a link of a chain relative to another joint, one in the skater's frame keeping
         -- its children where they were, one in the world.
         assert(reskate.skater.pose({[49] = {place = {position = vector.create(0, 0, -0.1), relative_to = 278}},
@@ -3316,6 +7445,7 @@ void plugins_read_joints_and_tune_physics() {
     check(game.called("tune tuner PhysicsMode.JumpMaxHeight 2.50") && game.called("tune tuner PhysicsMode.AutoPushEnabled 1.00") &&
               game.called("tune tuner PhysicsMode.JumpMaxHeight none"),
           "A value set, a flag set, and let go\n" + environment.all());
+    check(game.called("pose tuner 0.25 103:0.00,0.00,0.00,1.00x1.00,2.00,0.50"), "A joint is scaled on each axis\n" + environment.all());
     check(game.called("pose tuner 0.50 8:0.00,0.00,0.00,1.00x1.00 44:0.00,0.00,0.71,0.71x1.00 103:0.00,0.00,0.00,1.00x0.00") &&
               game.called("pose tuner 1.00"),
           "Joints posed: a head shrunk, one turned 90 degrees about Z, and off\n" + environment.all());
@@ -3324,6 +7454,12 @@ void plugins_read_joints_and_tune_physics() {
               game.called("pose order tuner 42 103 278 49"),
           "Joints set to places: in their parent's frame, another joint's, the world and the skater's, the children kept; "
           "each posed after the joint it is placed relative to\n" + environment.all());
+    check(game.called("pose tuner 1.00 44:0.00,0.00,0.00,1.00x1.00 s=1.00,2.00,3.00 103:0.00,0.00,0.00,1.00x1.00 place@parent p0.00,0.10,0.00 s=2.00,2.00,2.00"),
+          "A scale that is set rather than multiplied, with a place and on its own\n" + environment.all());
+    check(game.called("pose tuner 0.75 whole 393 from 2 to 394: 7 p0.07,0.50,0.00 r0.00,1.00,0.00,0.00 s1.00,2.00,1.00"),
+          "The whole pose read, changed and set: every joint from 2, its rotation brought to a length of 1\n" + environment.all());
+    check(game.called("pose tuner 1.00 2:0.00,0.00,0.00,1.00x1.00 place@parent p0.00,0.00,0.00 r0.00,0.00,0.00,1.00 s=0.00,0.00,0.00"),
+          "A pose of the first joints sets only those\n" + environment.all());
     check(game.called("setting tuner Camera.Height 1.5") && game.called("setting tuner Chat.Show true") &&
               game.called("setting tuner Render.Mode fast") && game.called("setting tuner Camera.Height none"),
           "Game settings held and let go\n" + environment.all());
@@ -3377,6 +7513,16 @@ void plugins_touch_hide_and_ray_at_players() {
         assert(not pcall(reskate.session.raycast, vector.create(0, 0, 0), vector.create(2000, 0, 0)), "too long")
         assert(reskate.session.hide("12") and reskate.session.hidden()[1] == "12")
         assert(reskate.session.hide({id = "12"}, false) and #reskate.session.hidden() == 0)
+        -- A player's skater drawn somewhere else: where it stands, or one of its joints, put at a place.
+        assert(reskate.session.place("12", {position = vector.create(1, 2, 3)}))
+        assert(reskate.session.place({id = "12"}, {position = vector.create(4, 5, 6), rotation = {0, 0, 0, 2}, joint = "hips"}))
+        assert(reskate.session.place("12", {position = vector.create(7, 8, 9), board = false}))
+        assert(reskate.session.place("12", nil))
+        assert(not pcall(reskate.session.place, "12", {}), "a place has a position")
+        assert(not pcall(reskate.session.place, "12", {position = vector.create(0 / 0, 0, 0)}), "a finite position")
+        assert(not pcall(reskate.session.place, "12", {position = vector.create(0, 0, 0), rotation = {0, 0, 0, 0}}), "a rotation has a length")
+        assert(not pcall(reskate.session.place, "12", {position = vector.create(0, 0, 0), joint = 999}), "a joint of the skeleton")
+        assert(not pcall(reskate.session.place, "nobody", {position = vector.create(0, 0, 0)}), "a player")
         assert(not pcall(reskate.session.touch, true, 2), "a reach is 0 to 1 m")
         reskate.session.touch(true)
         reskate.on("touch", function(e)
@@ -3390,6 +7536,9 @@ void plugins_touch_hide_and_ray_at_players() {
     running(host, "tag", environment);
     check(environment.logged("[tag] rayed") && game.called("hide tag 12 on") && game.called("hide tag 12 off"),
           "Rays at players and a player hidden and shown\n" + environment.all());
+    check(game.called("place tag 12 at 1.0 2.0 3.0 turned no joint none") && game.called("place tag 12 at 4.0 5.0 6.0 turned 1.00 joint 7") &&
+              game.called("place tag 12 at 7.0 8.0 9.0 turned no joint none no board") && game.called("place tag 12 back"),
+          "A player's skater placed, by a joint and turned, and put back\n" + environment.all());
     check(!environment.logged("[tag] touch "), "Nobody within reach\n" + environment.all());
     const auto count = [&](std::string_view part) {
         return std::count_if(environment.logs.begin(), environment.logs.end(), [&](const auto& line) { return line.find(part) != std::string::npos; });
@@ -3411,10 +7560,12 @@ void plugins_touch_hide_and_ray_at_players() {
     host.apply({package("sneaky", {{manifest_file, manifest(R"("skater.read")")}, {"plugin/main.lua", R"(
         reskate.log(tostring(pcall(reskate.session.touch, true)) .. " " .. tostring(pcall(reskate.session.hide, "9")) .. " " ..
             tostring(pcall(reskate.session.raycast, vector.create(0, 1, 0), vector.create(1, 1, 0))) .. " " ..
-            tostring(pcall(reskate.on, "touch", function() end)))
+            tostring(pcall(reskate.on, "touch", function() end)) .. " " ..
+            tostring(pcall(reskate.session.place, "9", {position = vector.create(0, 0, 0)})))
     )"}})});
     ticks(host, environment, 1);
-    check(environment.logged("[sneaky] false false false false"), "session.skaters is needed\n" + environment.all());
+    check(environment.logged("[sneaky] false false false false false") && !game.called("place sneaky 9 at 0.0 0.0 0.0 turned no joint none"),
+          "session.skaters is needed\n" + environment.all());
 }
 
 // Menu pose observation is permission-gated and never writes board bones.
@@ -3501,6 +7652,16 @@ void plugins_type_and_use_the_room() {
         assert(reskate.room.state() == "open")
         reskate.room.leave()
         assert(reskate.room.state() == "idle")
+        assert(reskate.room.open({quiet = true}))
+        assert(not pcall(reskate.room.open, {quiet = 1}), "quiet is true or false")
+        reskate.room.leave()
+        assert(reskate.room.show(true))
+        assert(reskate.room.show(true, {skater = false}))
+        assert(reskate.room.show(false))
+        assert(not pcall(reskate.room.show), "on or off is said")
+        assert(not pcall(reskate.room.show, true, {skater = 1}), "skater is true or false")
+        local at = reskate.room.place()
+        assert(math.abs(at.x - 1) < 1e-3 and math.abs(at.y + 69.99) < 1e-3 and math.abs(at.z + 5.25) < 1e-3, "where the room is")
         reskate.log("typed")
     )";
     game.typed = "ab";
@@ -3509,11 +7670,15 @@ void plugins_type_and_use_the_room() {
     running(host, "editor", environment);
     check(environment.logged("[editor] typed"), "A plugin takes typing and the room\n" + environment.all());
     check(game.called("room open editor") && game.called("room leave editor"), "The room is walked to and from\n" + environment.all());
+    check(game.called("room quiet editor"), "The room is opened with the game's interface hidden\n" + environment.all());
+    check(game.called("room show editor true true") && game.called("room show editor true false") && game.called("room show editor false true"),
+          "The room's set is shown without the menu, with the skater or not, and taken away\n" + environment.all());
     host.apply({package("sneaky", {{manifest_file, manifest(R"("input")")}, {"plugin/main.lua", R"(
-        reskate.log(tostring(pcall(reskate.room.open)) .. " " .. tostring(pcall(reskate.room.state)))
+        reskate.log(tostring(pcall(reskate.room.open)) .. " " .. tostring(pcall(reskate.room.state)) .. " " ..
+                    tostring(pcall(reskate.room.show, true)) .. " " .. tostring(pcall(reskate.room.place)))
     )"}})});
     ticks(host, environment, 1);
-    check(environment.logged("[sneaky] false false"), "room is needed\n" + environment.all());
+    check(environment.logged("[sneaky] false false false false"), "room is needed\n" + environment.all());
 }
 
 // The game's own clips: listed once they are read, each a "game:" clip like any other.
@@ -3580,6 +7745,12 @@ void plugins_edit_clips() {
         assert(math.abs(s.rotation[3] - 0.70711) < 1e-3 and math.abs(s.rotation[4] - 0.70711) < 1e-3, "the hips turned 90 degrees")
         assert(math.abs(s.position.y - 0.5) < 1e-4 and math.abs(reskate.animation.sample(work, "hips", 0.25).position.y - 0.25) < 1e-4, "and moved, blended")
         assert(reskate.animation.sample(rec, 7, 0.5).rotation[4] == 1, "the recording stays as it was")
+        local many = reskate.animation.sample(work, {7, "hips", 8, 394, "board"}, 0.25)
+        local one = reskate.animation.sample(work, 8, 0.25)
+        assert(math.abs(many[7].position.y - 0.25) < 1e-4 and math.abs(many.hips.position.y - 0.25) < 1e-4, "joints sampled together")
+        assert(many[8].rotation[4] == one.rotation[4] and many[8].scale == one.scale and many[394] ~= nil, "as one at a time")
+        assert(many.board == nil and next(reskate.animation.sample(work, {}, 0)) == nil, "the board left out of a clip without it")
+        assert(not pcall(reskate.animation.sample, work, {7, "nose"}, 0), "a joint that is not one")
         assert(reskate.animation.edit(rec, {}, {name = "work"}) == "edit:work", "the same name again")
         assert(reskate.animation.sample("edit:work", 7, 0.5).rotation[4] == 1, "replaces it")
         local list = reskate.animation.joints()
@@ -3730,6 +7901,7 @@ void plugins_have_pages() {
     Host host(environment, Side::client);
     host.apply({script("pages", R"(
         local tab, on, strength = 1, false, 50
+        local size, name, tint, count, open, pick = 2, "Board", {r = 1, g = 0, b = 0}, 3, true, 0
         reskate.menu.page("Tools", function(ui)
             tab = ui:tabs("tabs", {"MAIN", "MORE"}, tab)
             ui:card("SWITCHES", "What it does")
@@ -3739,13 +7911,28 @@ void plugins_have_pages() {
             ui:note("A note")
             ui:warn("A warning")
             ui:button("go", "GO", true)
+            size = ui:buttons("sizes", {"50 MM", "54 MM", "58 MM"}, size) or size
+            name = ui:text("name", "Name", name, "Type a name")
+            tint = ui:colour("tint", "Tint", tint)
+            count = ui:stepper("count", "Count", count, 0, 10, 0.5, "%.1f")
+            open = ui:section("more", "MORE", "Folds away", open)
+            pick = ui:list("pick", "Pick", {"a", "b", "c", "d"}, pick)
+            assert(not pcall(ui.buttons, ui, "bad3", {}), "buttons are 1 to 32 names")
+            assert(not pcall(ui.stepper, ui, "bad4", "Bad", 1, 0, 2, 0), "a step is above 0")
+            assert(not pcall(ui.list, ui, "bad5", "Bad", {}), "a list has items")
+            assert(not pcall(ui.colour, ui, "bad6", "Bad", {r = "x"}), "a colour is three numbers")
+            assert(not pcall(ui.colour, ui, "bad8", "Bad", {0/0, 0, 0}), "and finite ones")
+            assert(not pcall(ui.text, ui, "bad7", "Bad", string.rep("x", 201)), "a text field holds at most 200 characters")
             assert(not pcall(ui.slider, ui, "bad", "Bad", 1, 0, 2, "%s"), "a slider's format is one number")
             assert(not pcall(ui.slider, ui, "bad2", "Bad", 1, 0, 2, "%f %f"), "and only one")
         end)
         assert(not pcall(reskate.menu.page, "Again", function() end), "one page")
         assert(not pcall(reskate.menu.panel, "Tools", function() end), "a panel cannot share the page's title")
         reskate.menu.panel("Extra", function(ui) ui:label("more") end)
-        reskate.console.command("state", "x", function() reskate.log(string.format("state %d %s %.0f", tab, tostring(on), strength)) end)
+        reskate.console.command("state", "x", function()
+            reskate.log(string.format("state %d %s %.0f %d %s %.1f %.1f %s %d", tab, tostring(on), strength, size, name, tint.g, count,
+                tostring(open), pick))
+        end)
     )", R"("console", "menu")"), script("others", R"(
         reskate.menu.panel("Theirs", function(ui) ui:label("theirs") end)
     )", R"("menu")")});
@@ -3764,15 +7951,24 @@ void plugins_have_pages() {
           "The shown plugin's page is built, then its panels, and no other plugin's\n" + environment.all());
     using K = plugin_ui::Widget::Kind;
     const auto& w = environment.panels[0].widgets;
-    check(w.size() == 8 && w[0].kind == K::tabs && w[0].choices.size() == 2 && w[1].kind == K::card && w[1].help == "What it does" &&
+    check(w.size() == 14 && w[0].kind == K::tabs && w[0].choices.size() == 2 && w[1].kind == K::card && w[1].help == "What it does" &&
               w[2].help == "Turns it on" && w[3].format == "%.0f%%" && w[4].kind == K::info && w[4].help == "fine" && w[5].kind == K::note &&
               w[6].kind == K::warn && w[7].on,
           "with its tabs, cards, help, the slider's format, info lines, notes and a main button");
+    check(w[8].kind == K::buttons && w[8].choices.size() == 3 && w[8].chosen == 2 && w[9].kind == K::text && w[9].input == "Board" &&
+              w[9].help == "Type a name" && w[10].kind == K::colour && w[10].colour[0] == 1 && w[10].colour[1] == 0 && w[11].kind == K::stepper &&
+              w[11].step == 0.5f && w[11].value == 3 && w[11].format == "%.1f" && w[12].kind == K::section && w[12].on &&
+              w[12].help == "Folds away" && w[13].kind == K::list && w[13].choices.size() == 4 && w[13].chosen == 0 && w[13].rows == 6,
+          "and a row of buttons with one lit, a text field, a colour, a stepper, a section and a list");
     using A = plugin_ui::Action;
-    environment.actions = {A{"pages", "Tools", "tabs", false, 0, 2}, A{"pages", "Tools", "on", true}, A{"pages", "Tools", "strength", false, 75}};
+    environment.actions = {A{"pages", "Tools", "tabs", false, 0, 2}, A{"pages", "Tools", "on", true}, A{"pages", "Tools", "strength", false, 75},
+                           A{"pages", "Tools", "sizes", false, 0, 3}, A{"pages", "Tools", "name", false, 0, 0, "Deck"},
+                           A{"pages", "Tools", "tint", false, 0, 0, "", {0, 0.5f, 1}}, A{"pages", "Tools", "count", false, 7.3f},
+                           A{"pages", "Tools", "more", false}, A{"pages", "Tools", "pick", false, 0, 2}};
     ticks(host, environment, 10);
     host.run_console("state");
-    check(environment.logged("state 2 true 75"), "What the player did on it reaches the plugin\n" + environment.all());
+    check(environment.logged("state 2 true 75 3 Deck 0.5 7.5 false 2"),
+          "What the player did on it reaches the plugin, the stepper on its steps\n" + environment.all());
 }
 
 // A 16-bit mono WAVE file of `samples` at `rate`.
@@ -3796,11 +7992,69 @@ std::string wave_file(unsigned rate, std::size_t samples) {
     return out;
 }
 
+// An IMA ADPCM WAVE file of these blocks, as ffmpeg's adpcm_ima_wav writes one (its fact chunk when `frames`).
+std::string adpcm_file(unsigned channels, unsigned bits, unsigned block_align, const std::vector<std::uint8_t>& blocks, std::uint32_t frames = 0) {
+    std::string body = "WAVEfmt ";
+    const auto put = [&](std::uint32_t v, int bytes) {
+        for (int i = 0; i < bytes; ++i) body.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
+    };
+    put(20, 4);
+    put(0x11, 2);
+    put(channels, 2);
+    put(wave_rate, 4);
+    put(wave_rate * block_align / 9, 4);
+    put(block_align, 2);
+    put(bits, 2);
+    put(2, 2);
+    put(1 + (block_align - 4 * channels) * 2 / channels, 2); // its frames a block
+    if (frames) {
+        body += "fact";
+        put(4, 4);
+        put(frames, 4);
+    }
+    body += "data";
+    put(static_cast<std::uint32_t>(blocks.size()), 4);
+    body.append(blocks.begin(), blocks.end());
+    std::string out = "RIFF";
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((body.size() >> (8 * i)) & 0xff));
+    return out + body;
+}
+
+void plugins_play_ima_adpcm_sounds() {
+    const auto decode = [](const std::string& bytes, float most_seconds, std::string& error) {
+        return decode_wave(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()), most_seconds, error);
+    };
+    const auto as_played = [](int sample) { return static_cast<std::int16_t>(static_cast<float>(sample) / 32768.0f * 32767.0f); };
+    // Two mono blocks of 9 frames: a header (predictor, step index) and 8 nibbles, low first. The fact chunk
+    // keeps 13 of the 18. The values are those of the IMA ADPCM reference decoder.
+    const std::vector<std::uint8_t> mono{0xe8, 0x03, 0, 0, 0x77, 0x07, 0x9b, 0x10, 0x30, 0xf8, 20, 0, 0xf3, 0x48, 0x00, 0x8c};
+    const int expected[13] = {1000, 1011, 1041, 1104, 1113, 1056, 1034, 1040, 1058, -2000, -1957, -2040, -2052};
+    std::string error;
+    auto wave = decode(adpcm_file(1, 4, 8, mono, 13), 30, error);
+    check(wave && wave->samples.size() == 13, "An IMA ADPCM sound plays, as long as its fact chunk says: " + error);
+    bool same = wave != nullptr;
+    for (std::size_t i = 0; same && i < 13; ++i) same = wave->samples[i] == as_played(expected[i]);
+    check(same, "decoded as the reference decoder does, block by block");
+    wave = decode(adpcm_file(1, 4, 8, mono), 30, error);
+    check(wave && wave->samples.size() == 18, "every frame of its blocks without one");
+    // Two channels, each the other's mirror (every nibble's sign flipped): mixed to mono they cancel.
+    const std::vector<std::uint8_t> stereo{0xe8, 0x03, 0, 0, 0x18, 0xfc, 0, 0, 0x77, 0x07, 0x9b, 0x10, 0xff, 0x8f, 0x13, 0x98};
+    wave = decode(adpcm_file(2, 4, 16, stereo), 30, error);
+    same = wave && wave->samples.size() == 9;
+    for (std::size_t i = 0; same && i < 9; ++i) same = wave->samples[i] == 0;
+    check(same, "and its channels are mixed to mono, each from its own bytes: " + error);
+    check(!decode(adpcm_file(1, 4, 8, mono, 13), 0.0002f, error) && error.find("longer than") != std::string::npos,
+          "A long IMA ADPCM sound is refused");
+    check(!decode(adpcm_file(1, 3, 8, mono), 30, error) && !decode(adpcm_file(1, 4, 6, mono), 30, error) &&
+              error == "its format is not 8 to 32-bit PCM, 32-bit float or IMA ADPCM",
+          "and so are other bits a sample, and blocks that are not a header and whole 4-byte groups");
+}
+
 void plugins_play_their_own_sounds() {
     std::string error;
     const auto bytes = wave_file(8000, 4000);
     const auto wave = decode_wave(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()), 30, error);
-    check(wave && wave->samples.size() == 8000, "Half a second at 8 kHz is half a second at 16 kHz: " + error);
+    check(wave && wave->samples.size() == 24000, "Half a second at 8 kHz is half a second at 48 kHz: " + error);
     check(!decode_wave(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()), 0.25f, error),
           "and a sound longer than allowed is refused");
     TestEnvironment environment;
@@ -3810,6 +8064,9 @@ void plugins_play_their_own_sounds() {
         reskate.console.command("noise", "x", function()
             local beep = assert(reskate.audio.play("sounds/beep.wav", {volume = 0.5, pitch = 2, loop = true, position = vector.create(1, 2, 3)}))
             local motor = assert(reskate.audio.play("motor", {throttle = 0.4, speed = 10}))
+            -- A sound of the player's own: at the listener, not a place in the world.
+            assert(reskate.audio.play("sounds/beep.wav", {volume = 0.25, position = "listener"}))
+            assert(not pcall(reskate.audio.play, "sounds/beep.wav", {position = "nowhere"}), "a position is a vector, skater or listener")
             assert(reskate.audio.set(motor, {throttle = 0.9, position = "skater"}))
             assert(reskate.audio.playing(beep))
             reskate.audio.stop(beep)
@@ -3817,12 +8074,101 @@ void plugins_play_their_own_sounds() {
             assert(not pcall(reskate.audio.play, "../x/beep.wav"), "its own package")
             assert(not pcall(reskate.audio.play, "sounds/beep.wav", {volume = 3}), "a sane volume")
             reskate.log("sounded")
+            -- A burst (automatic fire, each shot several layers): sixty in a second, and the next is refused.
+            local played, why = 0, nil
+            for _ = 1, 80 do
+                local id, reason = reskate.audio.play("sounds/beep.wav")
+                if id then played += 1 else why = reason break end
+            end
+            assert(played >= 50 and played <= 60, "played " .. played)
+            reskate.log("burst: " .. tostring(why))
         end)
     )"}})});
     running(host, "noisy", environment);
     host.run_console("noise");
     check(environment.logged("[noisy] sounded"), "A plugin plays its own sounds\n" + environment.all());
-    for (const auto* call : {"sound noisy 8000 0.50 2.00 true at 1 2 3", "sound noisy motor 1.00 1.00 false", "change noisy 2 0.9 skater", "stop sound noisy 1"})
+    check(environment.logged("[noisy] burst: more than 60 sounds in a second"), "sixty a second, and the next is refused\n" + environment.all());
+    for (const auto* call : {"sound noisy 24000 0.50 2.00 true at 1 2 3", "sound noisy motor 1.00 1.00 false", "sound noisy 24000 0.25 1.00 false at listener",
+                             "change noisy 2 0.9 skater", "stop sound noisy 1"})
+        check(environment.fake.called(call), std::string("The game was asked: ") + call + "\n" + environment.all());
+}
+
+void plugins_play_any_number_of_different_sounds() {
+    // "play <round> <names...>" logs "<round> played <name>" or "<round> refused <name>: <why>".
+    const auto play = R"(
+        reskate.console.command("play", "round names", function(args)
+            for i = 2, #args do
+                local ok, why = pcall(reskate.audio.play, "sounds/" .. args[i] .. ".wav")
+                reskate.log(args[1] .. (ok and " played " or " refused ") .. args[i] .. (ok and "" or ": " .. tostring(why)))
+            end
+        end)
+    )";
+    const std::map<std::string, std::string> files{{manifest_file, manifest(R"("console", "audio")")}, {"sounds/a.wav", wave_file(wave_rate, 1000)},
+                                                   {"sounds/b.wav", wave_file(wave_rate, 2000)}, {"sounds/c.wav", wave_file(wave_rate, 3000)},
+                                                   {"plugin/main.lua", play}};
+    {
+        TestEnvironment environment;
+        Limits limits;
+        limits.sounds = 2;
+        Host host(environment, Side::client, limits);
+        host.apply({package("dj", files)});
+        running(host, "dj", environment);
+        // Holding two, a third lets go of the one played longest ago, and a wave let go plays again.
+        host.run_console("play 1 a b c a b");
+        check(environment.logged("1 played c") && environment.logged("1 played b") && !environment.logged("refused"),
+              "Past the limit the oldest idle wave is let go\n" + environment.all());
+        check(environment.fake.called("sound dj 1000 1.00 1.00 false") && environment.fake.called("sound dj 3000 1.00 1.00 false"),
+              "and every sound reached the game\n" + environment.all());
+        // While every wave it holds is still playing, a new one is refused; once one ends it plays.
+        environment.fake.hold_waves = true;
+        host.run_console("play 2 a b c");
+        check(environment.logged("2 played b") && environment.logged("2 refused c: ") && environment.logged("all it holds are playing"),
+              "Only waves no sound plays are let go\n" + environment.all());
+        environment.fake.held_waves.clear();
+        environment.fake.hold_waves = false;
+        host.run_console("play 3 c");
+        check(environment.logged("3 played c"), "A wave whose sound ended is let go\n" + environment.all());
+    }
+    {
+        // The bytes held count too: room for b (2000 samples) or c (3000), not both.
+        TestEnvironment environment;
+        Limits limits;
+        limits.sound_bytes = 5000 * sizeof(std::int16_t) - 1;
+        Host host(environment, Side::client, limits);
+        host.apply({package("dj", files)});
+        running(host, "dj", environment);
+        environment.fake.hold_waves = true;
+        host.run_console("play 1 b c");
+        check(environment.logged("1 played b") && environment.logged("1 refused c: "), "A plugin holds at most so many bytes of waves\n" + environment.all());
+        environment.fake.held_waves.clear();
+        environment.fake.hold_waves = false;
+        host.run_console("play 2 c b");
+        check(environment.logged("2 played c") && environment.logged("2 played b"), "and lets go of idle ones to stay under it\n" + environment.all());
+    }
+}
+
+void plugins_spatialize_the_station() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("speakers", R"(
+        reskate.console.command("place", "x", function()
+            assert(reskate.spatialize_music({left = 2, right = 0.5, lpf = 0.5, lpf_r = 0.25, itd = 12.7, env = 0.3}))
+            assert(reskate.spatialize_music({left = 9, right = -1, lpf = 0, itd = 400, env = 2, mute_loops = false}), "held to the ranges")
+            assert(not reskate.spatialize_music({active = false}) and not reskate.spatialize_music(false) and not reskate.spatialize_music())
+            assert(not pcall(reskate.spatialize_music, {left = 0/0}), "a finite number")
+            assert(not pcall(reskate.spatialize_music, 3), "a table, or nothing")
+            reskate.log("placed")
+        end)
+    )", R"("console", "music")"),
+                script("deaf", R"(
+        local ok, why = pcall(reskate.spatialize_music, {left = 2})
+        assert(not ok and why:find("permission"), tostring(why))
+        reskate.log("refused")
+    )", R"("console")")});
+    running(host, "speakers", environment);
+    host.run_console("place");
+    check(environment.logged("[speakers] placed") && environment.logged("[deaf] refused"), "A plugin with music spatializes the station; one without cannot\n" + environment.all());
+    for (const auto* call : {"spatial 2.00 0.50 0.50 0.25 12 0.30 true", "spatial 4.00 0.00 0.04 0.04 32 0.65 false", "spatial off"})
         check(environment.fake.called(call), std::string("The game was asked: ") + call + "\n" + environment.all());
 }
 
@@ -3846,6 +8192,133 @@ void plugins_play_sounds_and_read_the_mods() {
     check(environment.logged("played 10") && environment.sounds.size() == 10, "Ten sounds a second\n" + environment.all());
     host.run_console("mods");
     check(environment.logged("mods on on off nil 2"), "Mods by folder or title, on or off\n" + environment.all());
+}
+
+void plugins_read_item_origins_and_favorites() {
+    TestEnvironment environment;
+    environment.mod_list = {{"Author_Pack", "Author Pack", true, "Ada", "1.4.2"}, {"Bare", "Bare", false}};
+    auto& game = environment.fake;
+    game.origins_ready = false;
+    game.origin_rows = {
+        {"own_hat", true, false, "Author_Pack", "Author Pack", "Ada", "1.4.2"},
+        {"deck_stock", true, true, "Author_Pack", "Author Pack", "Ada", "1.4.2"},
+        {"grip_plain", true, false, "Author_Pack", "Author Pack", "", ""},
+        {"shoe_plain", false, true, {}, {}, {}, {}},
+    };
+    game.favorites_ready = false;
+    Host host(environment, Side::client);
+    host.apply({script("picker", R"(
+        local n = 0
+        reskate.on("favorites_changed", function()
+            n += 1
+            reskate.log("favorites changed " .. n)
+        end)
+        local function fields(row)
+            local names = {}
+            for key in pairs(row) do table.insert(names, key) end
+            table.sort(names)
+            return table.concat(names, ",")
+        end
+        reskate.console.command("origins_closed", "x", function()
+            local rows, ready = reskate.mods.item_origins({"own_hat", "shoe_plain"})
+            assert(ready == false, "catalogues not ready")
+            assert(rows.own_hat.source == "unknown" and fields(rows.own_hat) == "source", "a mod is not reported while the catalogues are unread")
+            assert(rows.shoe_plain.source == "unknown" and fields(rows.shoe_plain) == "source", "unknown is not the game")
+            local favs, why = reskate.menu.favorites()
+            assert(favs == nil and why == "not loaded", "favorites not loaded: " .. tostring(why))
+            reskate.log("closed origins")
+        end)
+        reskate.console.command("origins_open", "x", function()
+            local rows, ready = reskate.mods.item_origins({"Own_Hat", "deck_stock", "grip_plain", "shoe_plain", "no_such"})
+            assert(ready == true, "catalogues ready")
+            local hat = rows.Own_Hat
+            assert(hat.source == "mod" and hat.folder == "Author_Pack" and hat.title == "Author Pack"
+                and hat.author == "Ada" and hat.version == "1.4.2", "mod origin")
+            assert(fields(hat) == "author,folder,source,title,version", "a mod origin has those fields")
+            local deck = rows.deck_stock
+            assert(deck.source == "changed" and deck.folder == "Author_Pack" and deck.author == "Ada", "a game item a mod changes")
+            local grip = rows.grip_plain
+            assert(grip.source == "mod" and grip.folder == "Author_Pack" and grip.title == "Author Pack"
+                and grip.author == nil and grip.version == nil, "an undeclared author is left out")
+            local shoe = rows.shoe_plain
+            assert(shoe.source == "game" and fields(shoe) == "source", "a game item no mod touches")
+            assert(rows.no_such.source == "unknown" and fields(rows.no_such) == "source", "a key nowhere is unknown")
+            local S = reskate.Enums.ItemSource
+            assert(S.mod == "mod" and S.changed == "changed" and S.game == "game" and S.unknown == "unknown", "Enums.ItemSource")
+            assert(fields(S) == "changed,game,mod,unknown", "Enums.ItemSource holds the four sources")
+            assert(hat.source == S.mod and deck.source == S.changed and shoe.source == S.game and rows.no_such.source == S.unknown,
+                "a source is an Enums.ItemSource word")
+            assert(not pcall(function() S.other = "other" end), "Enums.ItemSource is read-only")
+            local empty, still = reskate.mods.item_origins({})
+            local count = 0
+            for _ in pairs(empty) do count += 1 end
+            assert(still == true and count == 0, "an empty ask is ready and empty")
+            reskate.log("open origins")
+        end)
+        reskate.console.command("favorites", "x", function()
+            local favs, why = reskate.menu.favorites()
+            assert(why == nil, tostring(why))
+            assert(favs.own_hat == true and favs.deck_stock == true and favs.shoe_plain == nil, "the starred keys")
+            local count = 0
+            for _ in pairs(favs) do count += 1 end
+            assert(count == 2, "only the starred keys")
+            reskate.log("favorites read")
+        end)
+        reskate.console.command("bounds", "x", function()
+            local too = {}
+            for i = 1, 4001 do too[i] = "k" end
+            local ok, err = pcall(reskate.mods.item_origins, too)
+            assert(not ok and tostring(err):find("at most 4000"), tostring(err))
+            ok, err = pcall(reskate.mods.item_origins, {string.rep("a", 256)})
+            assert(not ok and tostring(err):find("longer than 255"), tostring(err))
+            ok, err = pcall(reskate.mods.item_origins, "own_hat")
+            assert(not ok, tostring(err))
+            reskate.log("bounds held")
+        end)
+        reskate.console.command("mods", "x", function()
+            local pack, bare
+            for _, row in ipairs(reskate.mods.list()) do
+                if row.folder == "Author_Pack" then pack = row else bare = row end
+            end
+            assert(pack.title == "Author Pack" and pack.on == true and pack.author == "Ada" and pack.version == "1.4.2"
+                and pack.installed == nil, "author and version, and no invented install time")
+            assert(bare.folder == "Bare" and bare.on == false and bare.author == nil and bare.version == nil, "a mod that names none")
+            reskate.log("mod list")
+        end)
+    )", R"("console", "mods.read", "menu")"),
+        script("blocked", R"(
+        reskate.console.command("blocked", "x", function()
+            local ok, err = pcall(reskate.mods.item_origins, {"own_hat"})
+            assert(not ok and tostring(err):find("needs the \"mods.read\" permission"), tostring(err))
+            ok, err = pcall(reskate.menu.favorites)
+            assert(not ok and tostring(err):find("needs the \"menu\" permission"), tostring(err))
+            ok, err = pcall(reskate.on, "favorites_changed", function() end)
+            assert(not ok and tostring(err):find("needs the \"menu\" permission"), tostring(err))
+            reskate.log("blocked")
+        end)
+    )", R"("console")")});
+    running(host, "picker", environment);
+    running(host, "blocked", environment);
+    ticks(host, environment, 1);
+    check(!environment.logged("favorites changed"), "The first look does not pretend the set changed\n" + environment.all());
+    check(host.run_console("origins_closed") && environment.logged("closed origins"), "Unread catalogues stay unknown\n" + environment.all());
+    game.origins_ready = true;
+    check(host.run_console("origins_open") && environment.logged("open origins"), "Origins follow the merge and the catalogues\n" + environment.all());
+    game.favorites_ready = true;
+    game.favorite_generation = 1;
+    game.favorite_keys = {"own_hat", "deck_stock"};
+    ticks(host, environment, 1);
+    check(environment.logged("favorites changed 1"), "Loading the favorites file is a change\n" + environment.all());
+    check(host.run_console("favorites") && environment.logged("favorites read"), "Favorites read back\n" + environment.all());
+    ticks(host, environment, 1);
+    check(!environment.logged("favorites changed 2"), "The same set does not fire again\n" + environment.all());
+    game.favorite_keys = {"own_hat"};
+    game.favorite_generation = 2;
+    ticks(host, environment, 1);
+    check(environment.logged("favorites changed 2"), "Starring an item fires once\n" + environment.all());
+    check(host.run_console("bounds") && environment.logged("bounds held"), "Key limits match the grid\n" + environment.all());
+    check(host.run_console("mods") && environment.logged("mod list"), "The mod list names author and version\n" + environment.all());
+    check(host.run_console("blocked") && environment.logged("blocked"), "Without the permission the calls raise\n" + environment.all());
 }
 
 // Two games in one session, each with the same plugin, passing messages through their hosts.
@@ -4184,9 +8657,9 @@ void plugins_animate_the_skater() {
             local rec = reskate.animation.recorded()
             assert(rec == "rec:1", tostring(rec))
             assert(reskate.animation.recorded() == nil, "one recording, once")
-            for i = 1, 3 do reskate.animation.play(rec) end
-            local fifth, why = reskate.animation.play(rec)
-            assert(not fifth and why:find("4 times"), "4 a second")
+            for i = 1, 19 do reskate.animation.play(rec) end
+            local over, why = reskate.animation.play(rec)
+            assert(not over and why:find("20 times"), "20 a second")
             assert(reskate.animation.trick() == "kickflip")
             reskate.animation.forget(rec)
             assert(not pcall(reskate.animation.play, rec), "a forgotten recording is gone")
@@ -4203,6 +8676,79 @@ void plugins_animate_the_skater() {
                              "stop dancer"})
         check(environment.fake.called(call), std::string("The game was asked: ") + call + "\n" + environment.all());
     running(host, "dancer", environment);
+}
+
+// Clips and sounds read off the plugin's thread (reskate.animation.preload, reskate.audio.preload):
+// fn comes in a later tick, and once it says they're held, play finds them with their files gone. One
+// that can't be read or isn't one says why, at most limits_.preloads go at once, only the plugin's
+// own package is preloaded, and without its permission a plugin can't preload at all.
+void plugins_preload_clips_and_sounds() {
+    TestEnvironment environment;
+    Limits limits;
+    limits.preloads = 5;
+    Host host(environment, Side::client, limits);
+    dingosdk::anim_studio::Clip clip;
+    clip.joints = dingosdk::anim_studio::skeleton_joints;
+    clip.times = {0, 0.5f};
+    clip.frames.resize(clip.times.size() * clip.joints);
+    const auto bytes = dingosdk::anim_studio::clip_bytes(clip);
+    const std::string main = R"(
+        local function told(what) return function(ok, why) reskate.log(what .. " " .. tostring(ok) .. " " .. tostring(why)) end end
+        reskate.console.command("warm", "x", function()
+            assert(reskate.animation.preload("clips/spin.fas", told("spin")))
+            assert(reskate.audio.preload("sounds/beep.wav", told("beep")))
+            assert(reskate.animation.preload("clips/spin.fas", told("again")))
+            assert(reskate.animation.preload("notes.txt", told("notes")))
+            assert(reskate.audio.preload("sounds/missing.wav", told("missing")))
+            local ok, why = reskate.animation.preload("clips/other.fas")
+            assert(not ok and why:find("5 clips and sounds"), tostring(why))
+            assert(not pcall(reskate.animation.preload, "game:kickflip"), "a game clip isn't preloaded")
+            assert(not pcall(reskate.audio.preload, "motor"), "nor the motor")
+            assert(not pcall(reskate.animation.preload, "../other/spin.fas"), "its own package only")
+            reskate.log("asked")
+        end)
+        reskate.console.command("use", "x", function()
+            assert(reskate.animation.play("clips/spin.fas"))
+            assert(reskate.audio.play("sounds/beep.wav"))
+            reskate.log("used")
+        end)
+    )";
+    host.apply({package("preloader", {{manifest_file, manifest(R"("console", "skater.animation", "audio")")}, {"plugin/main.lua", main},
+                                      {"clips/spin.fas", std::string(bytes.begin(), bytes.end())}, {"sounds/beep.wav", wave_file(wave_rate, 1000)},
+                                      {"notes.txt", "x"}})});
+    running(host, "preloader", environment);
+    host.run_console("warm");
+    check(environment.logged("[preloader] asked") && !environment.logged("spin "), "Nothing is called back in the call that asks\n" + environment.all());
+    const auto start = std::chrono::steady_clock::now();
+    const auto all_told = [&] {
+        for (const auto* line : {"spin ", "beep ", "again ", "notes ", "missing "})
+            if (!environment.logged(line)) return false;
+        return true;
+    };
+    while (!all_told() && std::chrono::steady_clock::now() - start < std::chrono::seconds(10)) {
+        ticks(host, environment, 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(environment.logged("spin true nil") && environment.logged("beep true nil") && environment.logged("again true nil"),
+          "Preloads are called back once held\n" + environment.all());
+    check(environment.logged("notes false it is not one") && environment.logged("missing false it cannot be read"),
+          "A preload that can't be held says why\n" + environment.all());
+    const auto directory = scratch / "mods" / "preloader";
+    std::filesystem::remove(directory / "clips" / "spin.fas");
+    std::filesystem::remove(directory / "sounds" / "beep.wav");
+    host.run_console("use");
+    check(environment.logged("[preloader] used"), "Preloaded clips and sounds play without their files\n" + environment.all());
+    running(host, "preloader", environment);
+
+    host.apply({script("no-preload", R"(
+        local ok, why = pcall(reskate.animation.preload, "clips/spin.fas")
+        assert(not ok and why:find("skater.animation"), tostring(why))
+        ok, why = pcall(reskate.audio.preload, "sounds/beep.wav")
+        assert(not ok and why:find("\"audio\""), tostring(why))
+        reskate.log("preloads refused")
+    )")});
+    running(host, "no-preload", environment);
+    check(environment.logged("preloads refused"), "Without the permission a plugin can't preload\n" + environment.all());
 }
 
 void plugins_call_and_hear_each_other() {
@@ -4267,7 +8813,7 @@ void web_requests_go_only_to_listed_domains() {
                            "https://api.example.com/a b", "ftp://api.example.com/"} do
                 assert(not pcall(reskate.http.request, {url = bad}, function() end), bad)
             end
-            assert(not pcall(reskate.http.request, {url = "https://api.example.com/", method = "DELETE"}, function() end))
+            assert(not pcall(reskate.http.request, {url = "https://api.example.com/", method = "CONNECT"}, function() end))
             reskate.log("web fine")
         end)
         reskate.console.command("many", "x", function()
@@ -4283,9 +8829,43 @@ void web_requests_go_only_to_listed_domains() {
     ticks(host, environment, 1);
     check(environment.logged("[web] answer 200 hello nil"), "and the answer comes back\n" + environment.all());
     host.run_console("many");
-    check(environment.logged("many more than 4 web requests waiting"), "4 waiting at most\n" + environment.all());
+    check(environment.logged("many more than 8 web requests waiting"), "8 waiting at most\n" + environment.all());
 }
 
+
+void preview_board_material_scope() {
+    TestEnvironment environment;
+    Host host(environment, Side::client);
+    host.apply({script("preview_material", R"(
+        assert(reskate.board.parameter_scopes()[2] == "preview")
+        assert(#reskate.board.parameters("grip", "preview") == 4)
+        assert(reskate.board.set_parameter("grip", "graphic", {r=.3, g=.4, b=.5}, "preview"))
+        reskate.board.clear_parameter(nil, nil, "preview")
+        assert(not pcall(reskate.board.parameters, "deck", "other"))
+        assert(not pcall(reskate.board.set_parameter, "deck", "base", 1, "other"))
+        assert(not pcall(reskate.board.clear_parameter, nil, nil, "other"))
+        reskate.log("preview material routed")
+    )", R"("board", "room")"), script("preview_denied", R"(
+        local ok, why = pcall(reskate.board.parameters, "deck", "preview")
+        assert(not ok and why:find('needs the "room" permission'), tostring(why))
+        ok, why = pcall(reskate.board.set_parameter, "deck", "base", {r=0,g=0,b=0}, "preview")
+        assert(not ok and why:find('needs the "room" permission'), tostring(why))
+        ok, why = pcall(reskate.board.clear_parameter, nil, nil, "preview")
+        assert(not ok and why:find('needs the "room" permission'), tostring(why))
+        reskate.log("preview room permission enforced")
+    )", R"("board")"), script("preview_no_board", R"(
+        assert(not pcall(reskate.board.parameter_scopes))
+        assert(not pcall(reskate.board.parameters, "deck", "preview"))
+        assert(not pcall(reskate.board.set_parameter, "deck", "base", 0, "preview"))
+        assert(not pcall(reskate.board.clear_parameter, nil, nil, "preview"))
+        reskate.log("preview board permission enforced")
+    )", R"("room")")});
+    check(environment.logged("preview material routed") && environment.logged("preview room permission enforced") &&
+          environment.logged("preview board permission enforced"), "Preview scope permissions\n" + environment.all());
+    const auto& calls = environment.fake.calls;
+    for (const auto* expected : {"preview parameters", "preview set", "preview clear"})
+        check(std::count(calls.begin(), calls.end(), expected) == 1, "Preview scope dispatch once");
+}
 
 void declared_board_colours_through_the_api() {
     TestEnvironment environment;
@@ -4440,6 +9020,22 @@ void the_wider_set_reaches_the_game() {
             assert(reskate.board.set(12, {position = vector.create(0, 2, 0), rotation = {0, 0, 0, 2}, space = "world"}))
             assert(not pcall(reskate.board.set, 1, {position = vector.create(0, 0, 0)}), "bone 1 places the board")
             assert(reskate.board.hide(3))
+            -- The whole board somewhere: held out in front of the skater, turned on its side, as a plugin that
+            -- has him carry it would; in the world, halfway there; and let go.
+            assert(reskate.board.mount({position = vector.create(0, 1.1, 0.4), rotation = {0, 0, 2, 0}, relative_to = "skater"}))
+            assert(reskate.board.mount({position = vector.create(5, -69, 2)}, 0.5))
+            assert(reskate.board.mount(nil))
+            -- A board laid on a stand with its front truck turned: a bone under the mount placed with it.
+            assert(reskate.board.mount({position = vector.create(1, 2, 3), bones = {[4] = {rotation = {0, 2, 0, 0}}, [9] = {position = vector.create(0, -0.05, 0.2)}}}))
+            assert(reskate.board.mount(nil))
+            assert(not pcall(reskate.board.mount, {position = vector.create(0, 0, 0), bones = {[2] = {rotation = {0, 0, 0, 1}}}}), "bones 3 to 15")
+            assert(not pcall(reskate.board.mount, {position = vector.create(0, 0, 0), bones = {[16] = {rotation = {0, 0, 0, 1}}}}), "bones 3 to 15")
+            assert(not pcall(reskate.board.mount, {position = vector.create(0, 0, 0), bones = {[4] = {}}}), "a position or a rotation")
+            assert(not pcall(reskate.board.mount, {position = vector.create(0, 0, 0), bones = {[4] = {position = vector.create(0, 5, 0)}}}), "within 2 m")
+            assert(not pcall(reskate.board.mount, {position = vector.create(0, 0, 0), relative_to = "moon"}), "the world or the skater")
+            assert(not pcall(reskate.board.mount, {position = vector.create(0, 30, 0), relative_to = "skater"}), "within 20 m of him")
+            assert(not pcall(reskate.board.mount, {position = vector.create(0, 0, 0)}, 2), "a weight is 0 to 1")
+            assert(not pcall(reskate.board.mount, {rotation = {0, 0, 0, 1}}), "a mount has a position")
             reskate.board.park({12, 13, 14, 15})
             assert(reskate.board.scale(6, 1.5) and reskate.board.scale(7, vector.create(1, 2, 3)) and reskate.board.scale(10))
             assert(not pcall(reskate.board.scale, 1, 2), "bone 1 places the board")
@@ -4468,8 +9064,10 @@ void the_wider_set_reaches_the_game() {
             assert(math.abs(m.deck.position.y - 0.1) < 1e-6, "and its deck, on the board's place")
             assert(reskate.skater.wipeout(2))
             local again, two = reskate.skater.wipeout(2)
-            assert(not again and two:find("2 s"), "one wipeout every 2 s")
+            assert(not again and two:find("four wipeouts a second"), "four wipeouts a second at most")
             assert(not pcall(reskate.skater.wipeout, 10), "a gentle force")
+            assert(reskate.skater.skydive(), "the game's skydive")
+            assert(reskate.skater.skydive(), "asked every tick: no limit of its own")
             reskate.log("physics fine")
         end)
         reskate.on("chat", function(line) reskate.log("chat " .. line.name .. ": " .. line.text) end)
@@ -4492,6 +9090,8 @@ void the_wider_set_reaches_the_game() {
             assert(reskate.objects.remove("42"))
             assert(not pcall(reskate.objects.remove, "not a number"))
             assert(reskate.world.set_time("night") and reskate.world.set_control("fog", 1) and reskate.world.set_park("historic", "skatepark_02"))
+            local controls = reskate.world.controls()
+            assert(controls and controls.fog == 0 and controls.fog_distance == 1.5 and controls.clouds == -1, "the world controls as they are")
             local ok, why = reskate.world.set_time("never")
             assert(not ok and why == "refused")
             assert(#reskate.travel.locations() == 1 and #reskate.travel.levels() == 1)
@@ -4595,11 +9195,16 @@ void the_wider_set_reaches_the_game() {
               game.called("board park wide 4") && game.called("board toss wide 2 3 -2") && game.called("board scale wide 6 1.5 1.5 1.5") &&
               game.called("board scale wide 7 1.0 2.0 3.0") && game.called("board scale wide 10 none"),
           "A plugin changes what is drawn of the board\n" + environment.all());
+    check(game.called("board mount wide 0.00,1.10,0.40 r0.00,0.00,1.00,0.00 skater 1.00") &&
+              game.called("board mount wide 5.00,-69.00,2.00 r0.00,0.00,0.00,1.00 world 0.50") && game.called("board mount wide none") &&
+              game.called("board mount bone 4 held r0.00,1.00,0.00,0.00") && game.called("board mount bone 9 at 0.00,-0.05,0.20"),
+          "The whole board placed under the skater, in the world at a weight, and let go\n" + environment.all());
     check(game.called("board parameter wide 1 873f48af36e50d59 colour 1.0") && game.called("board parameter wide 0 841c7d74837f1d39 number 2.5") &&
               game.called("board parameter clear wide 1 8c46cd354b18a9e2") && game.called("board parameter clear wide -1 all"),
           "and holds its shader parameters\n" + environment.all());
     host.run_console("physics");
     check(environment.logged("[wide] physics fine") && game.called("wipeout 2.0"), "The board's motion reads, and a wipeout is asked for\n" + environment.all());
+    check(game.called("skydive"), "The game's skydive is asked for\n" + environment.all());
     ticks(host, environment, 10);
     const auto screen = std::find_if(environment.panels.begin(), environment.panels.end(), [](const auto& p) { return p.screen; });
     check(screen != environment.panels.end() && screen->title == "Big" && screen->widgets.size() == 2, "Its open screen is built, without the menu");
@@ -4637,6 +9242,63 @@ void level_events_reach_plugins() {
     host.set_level("");
     check(environment.logged("loaded sanvan / sanvan") && environment.logged("leaving sanvan") &&
           environment.logged("loaded park / park") && environment.logged("leaving park"), "Level events in order\n" + environment.all());
+}
+
+// The pause menu, ReSkate's menu (its window or one of its pages in the pause menu) and the replay
+// editor: read with menu.state, and heard as they come and go, once each change. A plugin without
+// the menu permission gets neither.
+void plugins_know_what_menu_is_up() {
+    TestEnvironment environment;
+    auto& game = environment.fake;
+    game.menu_state_now = {.pause = true, .known = true}; // already up when the plugin loads
+    Host host(environment, Side::client);
+    host.apply({script("menus", R"(
+        local now = reskate.menu.state()
+        reskate.log(string.format("at load known %s pause %s reskate %s replay %s page %s", tostring(now.known), tostring(now.pause),
+            tostring(now.reskate), tostring(now.replay_editor), tostring(now.page)))
+        assert(reskate.Enums.MenuPage.mod_manager == "mod_manager")
+        local function shown(s)
+            local up = {}
+            if not s.known then table.insert(up, "unknown") end
+            if s.pause then table.insert(up, "pause") end
+            if s.reskate then table.insert(up, "reskate") end
+            if s.replay_editor then table.insert(up, "replay") end
+            if s.page then table.insert(up, s.page) end
+            return #up > 0 and table.concat(up, "+") or "nothing"
+        end
+        reskate.on("menu_changed", function(state, previous) reskate.log("menu " .. shown(previous) .. " to " .. shown(state)) end)
+    )", R"("menu")"), script("blind", R"(
+        local ok, err = pcall(reskate.menu.state)
+        assert(not ok and err:find("needs the \"menu\" permission"), err)
+        ok, err = pcall(reskate.on, "menu_changed", function() end)
+        assert(not ok and err:find("needs the \"menu\" permission"), err)
+        reskate.log("blind refused")
+    )")});
+    running(host, "menus", environment);
+    running(host, "blind", environment);
+    check(environment.logged("at load known true pause true reskate false replay false page nil") && environment.logged("blind refused"),
+          "The state reads at load, and not without the permission\n" + environment.all());
+    ticks(host, environment, 3);
+    check(!environment.logged("[menus] menu "), "What was up before is not news\n" + environment.all());
+
+    game.menu_state_now = {.pause = true, .reskate = true, .page = "mod_manager", .known = true};
+    ticks(host, environment, 3);
+    game.menu_state_now = {.known = true};
+    ticks(host, environment, 1);
+    game.menu_state_now.reskate = true; // the windowed menu, over the game
+    ticks(host, environment, 1);
+    game.menu_state_now = {.replay_editor = true, .known = true};
+    ticks(host, environment, 2);
+    game.menu_state_now.known = false; // the game's screen model is lost: a closed pause menu is no longer known
+    ticks(host, environment, 1);
+    check(environment.logged("[menus] menu pause to pause+reskate+mod_manager") &&
+              environment.logged("[menus] menu pause+reskate+mod_manager to nothing") &&
+              environment.logged("[menus] menu nothing to reskate") && environment.logged("[menus] menu reskate to replay") &&
+              environment.logged("[menus] menu replay to unknown+replay"),
+          "Each change is heard with what was up before\n" + environment.all());
+    const auto heard = std::count_if(environment.logs.begin(), environment.logs.end(),
+                                     [](const std::string& line) { return line.find("[menus] menu ") != std::string::npos; });
+    check(heard == 5, std::format("Once each, not every tick ({} heard)\n", heard) + environment.all());
 }
 
 void timers_run_when_due() {
@@ -4683,6 +9345,7 @@ void discovery_finds_the_plugins_among_the_mods_left_on() {
     const auto mods = root / "Mods";
     write(mods / "Alpha" / manifest_file, manifest());
     write(mods / "Alpha" / "plugin" / "main.lua", "");
+    write(mods / "Alpha" / "manifest.json", R"({"name":"Alpha Pack","author":"Ada","version_number":"1.4.2"})");
     write(mods / "Beta" / manifest_file, manifest());
     write(mods / "Beta" / "plugin" / "main.lua", "");
     write(mods / "Beta" / "bin" / "tool.exe", "x");
@@ -4691,15 +9354,64 @@ void discovery_finds_the_plugins_among_the_mods_left_on() {
     write(mods / "JustAMap" / "manifest.json", R"({"name": "Just a map"})");
     check(dingosdk::mods::set_mod_enabled(mods, "Gamma", false), "mods.json switches a mod off");
     FileChecks checks;
-    auto found = discover(root, checks);
+    std::vector<ModInfo> listed;
+    auto found = discover(root, checks, &listed);
     std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
     check(found.size() == 2 && found[0].id == "Alpha" && found[1].id == "Beta", "Only the plugins left on are found");
+    const auto alpha = std::find_if(listed.begin(), listed.end(), [](const ModInfo& mod) { return mod.folder == "Alpha"; });
+    check(alpha != listed.end() && alpha->title == "Alpha Pack" && alpha->author == "Ada" && alpha->version == "1.4.2",
+          "A mod's manifest author and version are what reskate.mods.list reports");
     check(found[0].refusal.empty() && found[1].refusal.find("bin/tool.exe") != std::string::npos, "with what their files say");
     const auto before = found[0].fingerprint;
     write(mods / "Alpha" / "plugin" / "main.lua", "-- changed");
     auto again = discover(root, checks);
     std::sort(again.begin(), again.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
     check(again[0].fingerprint != before, "A changed file changes the fingerprint, which reloads it");
+}
+
+// A plugin a dedicated server brought here is the server's: it runs only on servers that require it.
+void a_servers_plugin_runs_only_on_servers_that_require_it() {
+    namespace scope = server_scope;
+    const auto mods = scratch / "server-scope-game" / "Mods";
+    std::filesystem::create_directories(mods);
+    check(scope::read(mods).empty(), "No plugin is a server's before one brings any");
+    check(scope::set(mods, "Team-Drone", true) && scope::set(mods, "neekgate-FPV_Drone", true) && scope::set(mods, "Team-Drone", true),
+          "A plugin a server brought is marked as the server's");
+    const auto marked = scope::read(mods);
+    check(marked == scope::Folders{"team-drone", "neekgate-fpv_drone"}, "The mark is kept by mod folder, whatever its case, once each");
+
+    // The player's own plugins run everywhere, in a session or not.
+    check(scope::runs(marked, {}, "Team-Filmer", "Filmer", "Team") && scope::runs(marked, {"Team-Drone"}, "Team-Filmer", "Filmer", "Team"),
+          "A plugin of the player's own was held back");
+    // A server's own: nowhere but on a server that requires it.
+    check(!scope::runs(marked, {}, "Team-Drone", "Drone", "Team"), "A server's plugin ran outside any server");
+    check(!scope::runs(marked, {"Team-Filmer", "Other-Drone"}, "Team-Drone", "Drone", "Team"),
+          "A server's plugin ran on a server that does not require it");
+    check(scope::runs(marked, {"Team-Filmer", "team-drone"}, "Team-Drone", "Drone", "Team") &&
+              scope::runs(marked, {"Team-Drone-1.2.0"}, "TEAM-DRONE", "", ""),
+          "A server's plugin did not run on a server that requires it");
+    // A package is the mod in its folder, or the one with its name and author (map_download.h).
+    check(scope::names("neekgate-FPV_Drone-2.0.1", "neekgate-FPV_Drone", "", "") && scope::names("neekgate-FPV_Drone", "drone-dev", "FPV_Drone", "Neekgate"),
+          "A required package did not name its plugin");
+    check(!scope::names("neekgate-FPV_Drone", "drone-dev", "FPV_Drone", "") && !scope::names("neekgate-FPV_Drone", "neekgate-FPV", "FPV", "other") &&
+              !scope::names("", "", "", ""),
+          "A required package named a plugin that is not its own");
+    check(scope::runs(marked, {"neekgate-FPV_Drone"}, "neekgate-FPV_Drone", "FPV Drone", "neekgate"), "A marked plugin is known by its folder");
+
+    // The player makes one their own; a mod that is taken out is forgotten.
+    check(scope::set(mods, "TEAM-DRONE", false) && scope::read(mods) == scope::Folders{"neekgate-fpv_drone"}, "A plugin made the player's own stayed the server's");
+    check(scope::runs(scope::read(mods), {}, "Team-Drone", "Drone", "Team"), "and runs everywhere again");
+    scope::keep_only(mods, {"Neekgate-FPV_Drone", "Team-Drone"});
+    check(scope::read(mods).size() == 1, "A plugin still in Mods was forgotten");
+    scope::keep_only(mods, {"Team-Drone"});
+    check(scope::read(mods).empty() && !std::filesystem::exists(mods / scope::file_name), "A plugin taken out of Mods is forgotten, and the file with the last");
+
+    // A file that is not the list marks nothing, so every plugin runs as before.
+    write(mods / scope::file_name, R"({"Team-Drone": true})");
+    check(scope::read(mods).empty(), "A file that is no list marked a plugin");
+    write(mods / scope::file_name, "not json");
+    check(scope::read(mods).empty() && scope::set(mods, "Team-Drone", true) && scope::read(mods) == scope::Folders{"team-drone"},
+          "A broken file is replaced by the next mark");
 }
 
 void discovery_can_recheck_sources_when_mod_metadata_is_unchanged() {
@@ -4801,386 +9513,6 @@ void an_approved_plugin_runs_only_the_source_snapshot_it_was_shown() {
     check(host.switch_on("snapshot").find("started") != std::string::npos, "A new explicit approval starts the changed snapshot");
     check(environment.logged("entry-new"), "The new entry runs only after the new approval");
     host.shutdown();
-}
-
-// contrib/plugins, kept on this machine and out of the repository: a test of one that is not here
-// is skipped (main reports it), not failed.
-struct Absent {
-    std::string id;
-};
-std::filesystem::path contrib_plugin(const std::string& id) {
-    const auto directory = std::filesystem::path(RESKATE_SOURCE_DIR) / "contrib" / "plugins" / id;
-    if (!std::filesystem::exists(directory / "reskate-plugin.json")) throw Absent{id};
-    return directory;
-}
-Candidate contributed(const std::string& id) {
-    const auto directory = contrib_plugin(id);
-    return {id, directory, "1", check_package_files(directory)};
-}
-std::string printed_lines(const TestEnvironment& environment) {
-    std::string text;
-    for (const auto& line : environment.lines) text += line + "\n";
-    return text;
-}
-
-// Use the Blood package's own manifest: model-only tests miss permission changes
-// that remove the poses and contact normals before physics_step reaches it.
-void blood_renders_an_impact_through_the_host() {
-    TestEnvironment environment;
-    auto& game = environment.fake;
-    Host host(environment, Side::client);
-    host.apply({contributed("blood")});
-    running(host, "blood", environment);
-    check(host.run_console("blood test") && environment.printed("tests passed"),
-          "Blood's own checks pass:\n" + printed_lines(environment) + environment.all());
-    check(host.run_console("blood on") && host.run_console("blood color 2"), "Blood is enabled with green effects");
-
-    PhysicsStep step;
-    step.at = environment.now; step.seconds = .05f; step.state = 100; step.ragdoll = false;
-    const EffectMatrix pose{1,0,0,0,0,1,0,0,0,0,1,0,0,.15f,0,1};
-    step.poses.emplace("Pelvis", PhysicsStep::Pose{pose, {5, -10, 0}});
-    step.poses.emplace("Left forearm", PhysicsStep::Pose{pose, {5, -10, 0}});
-    game.steps.push_back(step);
-    ticks(host, environment, 1);
-    check(game.effects.empty(), "A pose without an impact creates no blood");
-
-    step.at = environment.now; step.state = 300; step.wipeout = true; step.ragdoll = true;
-    step.bodies.push_back({"Left forearm", 12, 5, false, false, true, Vec3{0,0,0}, Vec3{0,1,0}});
-    game.steps.push_back(step);
-    ticks(host, environment, 1);
-    running(host, "blood", environment);
-    const auto particles = std::count_if(game.effects.begin(), game.effects.end(), [](const auto& effect) {
-        return !effect.second.request.decal;
-    });
-    check(particles == 3 && game.effects.size() == 4,
-          "A host-delivered impact creates three particle sources and a decal; check events.physics.geometry in Blood's manifest\n" + environment.all());
-    for (const auto& [id, effect] : game.effects) {
-        (void)id;
-        check(effect.owner == "blood" && effect.request.asset.find("_green") != std::string::npos,
-              "Blood uses its declared green assets");
-        check(!effect.request.decal || effect.request.attach, "The impact stain attaches to the receiving surface");
-    }
-    check(host.run_console("blood") && environment.printed("1 impacts, 3 particle sources, 1 marks"),
-          "Blood reports the impact delivered through its real permissions:\n" + printed_lines(environment));
-    host.switch_off("blood");
-    check(game.effects.empty(), "Disabling Blood releases the impact effects");
-    std::cout << "Blood package: model checks and host-delivered impact passed\n";
-}
-
-void reskate_test_passes_its_own_checks() {
-    TestEnvironment environment;
-    std::filesystem::remove_all(scratch / "storage" / "reskate-test");
-    environment.mod_list = {{"reskate-test", "ReSkate_Test", true}};
-    Host host(environment, Side::client);
-    host.apply({contributed("reskate-test")});
-    running(host, "reskate-test", environment);
-    ticks(host, environment, 5);
-    check(host.run_console("ptest all"), "ptest is its command");
-    ticks(host, environment, 120); // its later checks run on timers
-    const auto output = printed_lines(environment);
-    check(output.find("ptest: 79 passed, 0 failed, 10 skipped") != std::string::npos &&
-          output.find("FAIL") == std::string::npos, "Every reskate-test check passes:\n" + output + environment.all());
-    check(host.run_console("ptest echo a b") && environment.printed("ptest echo: a b"), "and its echo command answers");
-    // With a skater on the ground, its skater checks run too.
-    environment.local_skater = SkaterState{{5, 0, 5}, 0.3f, 2, 0, false, 0};
-    environment.lines.clear();
-    check(host.run_console("ptest skater"), "ptest skater");
-    check(environment.printed("ptest: 5 passed, 0 failed (skater 5/5)"), "The skater checks pass with a skater:\n" + printed_lines(environment));
-    check(host.run_console("ptest tp") && environment.teleports.size() == 1, "and ptest tp teleports it");
-    // ptest trick waits for a trick and says what its events held.
-    check(host.run_console("ptest trick"), "ptest trick");
-    host.trick({TrickNews::Kind::started, 0, 0, {1, 0, 1}});
-    host.trick({TrickNews::Kind::landed, 250, 2, {1, 0, 1}, {4, 0, 5}, 900});
-    check(environment.printed("ptest trick: started at (1.0, 0.0, 1.0)") &&
-          environment.printed("ptest trick: landed 250 points at x2.0 in 900 ms, from (1.0, 0.0, 1.0) to (4.0, 0.0, 5.0)"),
-          "ptest trick prints the trick");
-    environment.lines.clear();
-    check(host.run_console("ptest tricks") && environment.printed("ptest: 3 passed, 0 failed, 1 skipped"),
-          "and the tricks checks pass once one landed");
-    // Its panel on its page, and its test HUD.
-    environment.panels_open = true;
-    ticks(host, environment, 10);
-    check(environment.panels.size() == 1 && environment.panels[0].title == "reskate-test" && environment.panels[0].widgets.size() == 8,
-          "Its panel is built while the menu shows its page");
-    environment.actions = {plugin_ui::Action{"reskate-test", "reskate-test", "press"}, plugin_ui::Action{"reskate-test", "reskate-test", "hud", true}};
-    ticks(host, environment, 10);
-    check(environment.panels[0].widgets[1].text.find("pressed 1 times") != std::string::npos && environment.sounds.size() >= 1,
-          "and answers its button with a sound");
-    check(!environment.layers.empty() && environment.layers[0].shapes.size() >= 6, "Its HUD toggle draws the test HUD");
-    check(host.run_console("ptest hud") && environment.printed("ptest hud: off"), "and ptest hud switches it");
-    running(host, "reskate-test", environment);
-}
-
-// Road Rash as a mod (contrib/plugins/road-rash): its own checks of its rules pass, falls on one
-// side mark that side's leg first, and every mark goes on, at the 4 changes a second ReSkate takes.
-void road_rash_marks_the_skater_as_it_bails() {
-    TestEnvironment environment;
-    std::filesystem::remove_all(scratch / "storage" / "road-rash");
-    auto& game = environment.fake;
-    for (const auto* item : {"roadrash_leg_1", "roadrash_leg_2", "roadrash_leg_3_blood", "roadrash_leg_3_dry", "roadrash_arm_1", "roadrash_arm_2",
-                             "roadrash_arm_3_blood", "roadrash_face_1", "roadrash_face_2_blood"})
-        game.installed.insert(item);
-    Host host(environment, Side::client);
-    host.apply({contributed("road-rash")});
-    running(host, "road-rash", environment);
-    check(host.run_console("roadrash test"), "roadrash test");
-    check(environment.printed("roadrash: 11 passed, 0 failed") && !environment.printed("FAIL"),
-          "Road Rash's own checks pass:\n" + printed_lines(environment) + environment.all());
-    // Ten falls on the left, and one that is the tenth entering the wipeout again.
-    for (int i = 0; i < 10; ++i) {
-        game.news.falls.push_back({1.0f, 12, 1, {}});
-        environment.now += 2000;
-        ticks(host, environment, 1);
-    }
-    game.news.falls.push_back({0.4f, 12, 1, {}});
-    ticks(host, environment, 20);
-    environment.lines.clear();
-    check(host.run_console("roadrash"), "roadrash");
-    check(environment.printed("roadrash: on, 10 bail(s) counted (left leg 1, left arm 0, right leg 0, right arm 0, face 0)") &&
-              environment.printed("1 mark(s) worn"),
-          "Ten falls on the left mark the left leg:\n" + printed_lines(environment));
-    check(game.called("outfit road-rash tattoo_legl Pack/roadrash_leg_1 5 false") && !game.called("tattoo_arml"), "and it wears the first leg item");
-    // Every part at its worst: five items, more than ReSkate takes in a second.
-    game.calls.clear();
-    check(host.run_console("roadrash bails 25"), "roadrash bails");
-    ticks(host, environment, 120);
-    for (const auto* call : {"outfit clear road-rash ", "outfit road-rash tattoo_legl Pack/roadrash_leg_3_blood 5 false",
-                             "outfit road-rash tattoo_arml Pack/roadrash_arm_3_blood 5 false", "outfit road-rash tattoo_legr Pack/roadrash_leg_3_blood 5 false",
-                             "outfit road-rash tattoo_armr Pack/roadrash_arm_3_blood 5 false", "outfit road-rash moles Pack/roadrash_face_2_blood 0 false"})
-        check(game.called(call), std::string("Road Rash asked: ") + call + "\n" + environment.all());
-    environment.lines.clear();
-    check(host.run_console("roadrash"), "roadrash");
-    check(environment.printed("5 mark(s) worn"), "All five are worn:\n" + printed_lines(environment));
-    // Dry: the arm has no dry worst, so it wears the level below; the face too. Covering tattoos.
-    game.calls.clear();
-    check(host.run_console("roadrash blood 0") && host.run_console("roadrash tattoos 1"), "roadrash blood and tattoos");
-    ticks(host, environment, 240); // 1.5 s off first, then five items over two seconds
-    for (const auto* call : {"outfit road-rash tattoo_legl Pack/roadrash_leg_3_dry 5 true", "outfit road-rash tattoo_arml Pack/roadrash_arm_2 5 true",
-                             "outfit road-rash moles Pack/roadrash_face_1 0 true"})
-        check(game.called(call), std::string("Road Rash asked: ") + call + "\n" + environment.all());
-    // Healed, nothing goes back on; switched off, no bail counts.
-    game.calls.clear();
-    check(host.run_console("roadrash heal") && environment.printed("roadrash: healed"), "roadrash heal");
-    ticks(host, environment, 30);
-    check(game.called("outfit clear road-rash ") && !game.called("outfit road-rash"), "Healing takes every mark off");
-    check(host.run_console("roadrash 0"), "roadrash 0");
-    for (int i = 0; i < 12; ++i) {
-        game.news.falls.push_back({1.0f, 12, 1, {}});
-        environment.now += 2000;
-        ticks(host, environment, 1);
-    }
-    environment.lines.clear();
-    check(host.run_console("roadrash"), "roadrash");
-    check(environment.printed("roadrash: off, 0 bail(s) counted"), "Off, it counts nothing:\n" + printed_lines(environment));
-    // The switches are kept.
-    host.apply({});
-    host.apply({contributed("road-rash")});
-    running(host, "road-rash", environment);
-    environment.lines.clear();
-    check(host.run_console("roadrash"), "roadrash");
-    check(environment.printed("roadrash: off, 0 bail(s) counted") && environment.printed("blood off, covers tattoos on"),
-          "Its switches are kept:\n" + printed_lines(environment));
-    // Its panel.
-    environment.panels_open = true;
-    ticks(host, environment, 10);
-    check(environment.panels.size() == 1 && environment.panels[0].title == "Road Rash" && environment.panels[0].page &&
-              environment.panels[0].widgets.size() == 9 && environment.panels[0].widgets[0].kind == plugin_ui::Widget::Kind::card,
-          "Its page is built while the menu shows it");
-    environment.actions = {plugin_ui::Action{"road-rash", "Road Rash", "on", true}};
-    ticks(host, environment, 10);
-    environment.lines.clear();
-    check(host.run_console("roadrash"), "roadrash");
-    check(environment.printed("roadrash: on"), "and its toggle switches it on:\n" + printed_lines(environment));
-}
-
-// Board Break as a mod (contrib/plugins/board-break), in a copy with one crack among its sounds as
-// the deck pack brings them: its own checks pass, the stretches are kept off every board, a slam
-// breaks the board (the real deck goes away, the crack sounds) and riding again makes it whole.
-// Dual Stick as a mod (contrib/plugins/dual-stick): the companion's settings in its own data folder.
-// Its own checks pass; without the companion's file it creates none; with it, a preset changes the
-// preset's keys and keeps every other line.
-void dual_stick_edits_the_companions_settings() {
-    TestEnvironment environment;
-    auto& game = environment.fake;
-    Host host(environment, Side::client);
-    host.apply({contributed("dual-stick")});
-    running(host, "dual-stick", environment);
-    check(host.run_console("dualstick test"), "dualstick test");
-    check(environment.printed("dualstick: 12 passed, 0 failed") && !environment.printed("FAIL"),
-          "Dual Stick's own checks pass:\n" + printed_lines(environment) + environment.all());
-    environment.lines.clear();
-    check(host.run_console("dualstick preset xl") && environment.printed("session_controls.ini is not in"),
-          "Without the companion's file nothing is set:\n" + printed_lines(environment));
-    check(game.files.empty(), "and no file is made");
-    game.files["dual-stick/session_controls.ini"] = "; companion\r\n[SessionControls]\r\nControllerIndex = 2\r\nPopOnRelease=0\r\n\r\n[Menu]\r\nHotkey=End\r\n";
-    environment.lines.clear();
-    check(host.run_console("dualstick preset xl") && environment.printed("dualstick: saved."), "dualstick preset xl:\n" + printed_lines(environment));
-    const auto& text = game.files["dual-stick/session_controls.ini"];
-    check(text.starts_with("; companion\r\n[SessionControls]\r\nControllerIndex = 2\r\nPopOnRelease=1\r\n") &&
-              text.find("StickSteering=2\r\n") != std::string::npos && text.ends_with("\r\n\r\n[Menu]\r\nHotkey=End\r\n"),
-          "The XL preset's keys are written, every other line kept:\n" + text);
-    environment.lines.clear();
-    check(host.run_console("dualstick save 2") && host.run_console("dualstick status") && environment.printed("XL-style controls"),
-          "Saved to a slot, and read back:\n" + printed_lines(environment));
-    check(game.files["dual-stick/session_controls.ini"].find("[CustomPreset2]\r\n") != std::string::npos, "The slot is in the file");
-    // Its page builds, and picking Goofy there writes the stance.
-    environment.panels_open = true;
-    environment.shown = "dual-stick";
-    ticks(host, environment, 10);
-    running(host, "dual-stick", environment);
-    check(environment.panels.size() == 1 && environment.panels[0].page && environment.panels[0].title == "Dual Stick" &&
-              environment.panels[0].widgets.size() > 30,
-          "Dual Stick's page is built:\n" + environment.all());
-    environment.actions = {plugin_ui::Action{"dual-stick", "Dual Stick", "stance", false, 0, 3}};
-    ticks(host, environment, 10);
-    const auto& after = game.files["dual-stick/session_controls.ini"];
-    check(after.find("AutoStance=0\r\n") != std::string::npos && after.find("Stance=goofy\r\n") != std::string::npos,
-          "Goofy picked on the page is written:\n" + after + environment.all());
-}
-
-// Animator Studio as a mod (contrib/plugins/animator-studio): it records a trick, opens on it, keys a
-// joint, saves it to play in game, and puts it back in game when it starts again.
-void animator_studio_records_and_saves() {
-    TestEnvironment environment;
-    auto& game = environment.fake;
-    game.files.clear();
-    Host host(environment, Side::client);
-    host.apply({contributed("animator-studio")});
-    running(host, "animator-studio", environment);
-    check(host.run_console("studio status") && environment.printed("studio: closed; nothing recorded; 0 saved"),
-          "It starts closed:\n" + printed_lines(environment) + environment.all());
-    // Not in the middle of a bail: the game would take the studio's hold of the skater away.
-    environment.local_skater = SkaterState{{1, 0, 2}, 0, 0, 0, false, 0};
-    game.state = 301;
-    environment.lines.clear();
-    check(host.run_console("studio open") && host.run_console("studio status") && environment.printed("studio: closed") &&
-              !game.called("room open animator-studio"),
-          "It does not open during a bail:\n" + printed_lines(environment) + environment.all());
-    game.state.reset();
-    environment.local_skater = SkaterState{{1, 0, 2}, 0, 0, 0, false, 0};
-    check(host.run_console("studio record") && game.called("record animator-studio 10.0"), "It records\n" + environment.all());
-    ticks(host, environment, 3);
-    environment.lines.clear();
-    check(host.run_console("studio status") && environment.printed("studio: open; kickflip, 0.50 s; 0 saved"),
-          "and opens on the trick:\n" + printed_lines(environment) + environment.all());
-    check(game.called("velocity animator-studio 0.0 0.0 0.0") && !game.called("freeze animator-studio on"),
-          "The skater's board is stopped, and he stays on it (no noclip)\n" + environment.all());
-    ticks(host, environment, 2);
-    check(game.called("play animator-studio 3 frames 1.0 0.00 true at 0.00 paused floor"), "held on the skater\n" + environment.all());
-    // The game's own tricks, once its animations are read: one for each pop the game has a clip for.
-    game.game_clips_ready = true;
-    ticks(host, environment, 70);
-    environment.lines.clear();
-    check(host.run_console("studio status") && environment.printed("0 saved; 2 game tricks"), "The game's tricks are listed:\n" + printed_lines(environment));
-    // Past its loading screen, the studio's screen is drawn every frame, within the plugin's time.
-    ticks(host, environment, 300); // past the loading screen over the walk to the room
-    std::size_t tiles = 0, texts = 0;
-    for (const auto& layer : environment.layers)
-        for (const auto& shape : layer.shapes) {
-            tiles += shape.kind == plugin_ui::Shape::Kind::rough_rect;
-            texts += shape.kind == plugin_ui::Shape::Kind::text;
-        }
-    check(tiles > 30 && texts > 60, std::format("The studio's screen is drawn: {} tiles, {} texts\n", tiles, texts) + environment.all());
-    const auto studio_ms = status_of(host, "animator-studio").tick_ms;
-    std::cout << std::format("animator-studio: {:.3f} ms a tick open (its budget is 2 ms)\n", studio_ms);
-    check(studio_ms < 2, "It stays within its time");
-    running(host, "animator-studio", environment);
-    // The middle mouse button pans the camera: it moves sideways, looking the same way.
-    const auto last_camera = [&] {
-        std::string last;
-        for (const auto& c : game.calls)
-            if (c.starts_with("camera animator-studio")) last = c;
-        return last;
-    };
-    const auto camera_before = last_camera();
-    game.cursor_now = Game::Cursor{1300, 300, 0, false, false, true, false};
-    ticks(host, environment, 2);
-    game.cursor_now->x = 1500;
-    ticks(host, environment, 2);
-    game.cursor_now->middle = false;
-    ticks(host, environment, 2);
-    const auto camera_after = last_camera();
-    check(!camera_before.empty() && camera_before != camera_after &&
-              camera_before.substr(camera_before.find(" back")) == camera_after.substr(camera_after.find(" back")),
-          "The middle button pans: " + camera_before + " -> " + camera_after);
-    game.cursor_now.reset();
-    // Its own checks: the editing, the key maths against the baked clip, and every screen drawn.
-    environment.lines.clear();
-    check(host.run_console("studio test"), "studio test runs\n" + environment.all());
-    check(environment.printed(" failed") && !environment.printed("FAIL") && environment.printed(", 0 failed"),
-          "The studio's own checks pass:\n" + printed_lines(environment) + environment.all() + "\nstate: " + status_of(host, "animator-studio").state +
-              " " + status_of(host, "animator-studio").reason);
-    ticks(host, environment, 20);
-    check(environment.printed("studio test: every screen drawn"), "every screen is drawn:\n" + printed_lines(environment) + environment.all());
-    running(host, "animator-studio", environment);
-    ticks(host, environment, 70); // its file calls (64 a second) back
-    // Saved to play in game: a clip file and its keys, and the trick replaced.
-    environment.lines.clear();
-    check(host.run_console("studio ingame on"), "studio ingame runs\n" + environment.all());
-    check(host.run_console("studio save Kick One") && environment.printed("studio: Saved Kick One"),
-          "It saves:\n" + printed_lines(environment) + environment.all() + "\nstate: " + status_of(host, "animator-studio").state + " " +
-              status_of(host, "animator-studio").reason);
-    check(game.files.contains("animator-studio/anims/Kick One.fas") && game.files.contains("animator-studio/anims/Kick One.json"),
-          "a clip file and its keys in the data folder\n" + environment.all());
-    check(game.called("replace animator-studio kickflip any clip"), "and plays in game\n" + environment.all());
-    // It opened in the character room, and walks back from it as it closes.
-    check(game.called("room open animator-studio"), "The studio opens in the character room\n" + environment.all());
-    check(host.run_console("studio close") && game.called("room leave animator-studio"), "and leaves it as it closes\n" + environment.all());
-    // Typed into its card (the trick's name here): what is typed goes into the field, Enter keeps it.
-    check(host.run_console("studio open"), "studio open");
-    ticks(host, environment, 260); // past the walk's loading screen
-    running(host, "animator-studio", environment);
-    // The room gone from under it (the game's menu closed): the studio closes with it.
-    game.room_phase = "failed";
-    ticks(host, environment, 2);
-    environment.lines.clear();
-    check(host.run_console("studio status") && environment.printed("studio: closed"), "The studio closes with the room:\n" + printed_lines(environment));
-    // Started again, it puts it back in game.
-    game.calls.clear();
-    host.apply({});
-    host.apply({contributed("animator-studio")});
-    running(host, "animator-studio", environment);
-    check(game.called("replace animator-studio kickflip any clip") && environment.logged("[animator-studio] 1 saved animation(s) play in game"),
-          "Started again, the saved trick plays in game\n" + environment.all());
-    environment.lines.clear();
-    check(host.run_console("studio list") && environment.printed("studio: Kick One"), "and lists it:\n" + printed_lines(environment));
-}
-
-// Rock to Fakie as a mod (contrib/plugins/rock-to-fakie), on reskate.tricks.label and record_as: off
-// until switched on; then a held stall shows the label, B pressed in it asks for fakie_rock, and
-// leaving the stall gives the label back.
-void rock_to_fakie_relabels_and_records_the_stall() {
-    TestEnvironment environment;
-    std::filesystem::remove_all(scratch / "storage" / "rock-to-fakie");
-    auto& game = environment.fake;
-    game.telemetry = SkaterTelemetry{};
-    game.telemetry->watch.valid = true;
-    game.telemetry->watch.state = 400;
-    game.pad_bits_now = 0u;
-    Host host(environment, Side::client);
-    host.apply({contributed("rock-to-fakie")});
-    running(host, "rock-to-fakie", environment);
-    ticks(host, environment, 5);
-    check(!game.called("trick label"), "Off by default: nothing is asked\n" + environment.all());
-    check(host.run_console("rocktofakie on") && environment.printed("rocktofakie: on."), "rocktofakie on");
-    ticks(host, environment, 2);
-    check(game.called("trick label rock-to-fakie Board Stall=Rock to Fakie") && game.called("trick label rock-to-fakie Lip Stall=Rock to Fakie"),
-          "A held stall is labelled\n" + environment.all());
-    game.pad_bits_now = 0x2000u;
-    ticks(host, environment, 1);
-    check(game.called("trick record rock-to-fakie 9,12->187 250"), "B in the stall asks for fakie_rock\n" + environment.all());
-    game.calls.clear();
-    ticks(host, environment, 3);
-    check(!game.called("trick record"), "B held asks once\n" + environment.all());
-    game.telemetry->watch.state = 604;
-    game.pad_bits_now = 0u;
-    ticks(host, environment, 1);
-    check(game.called("trick label rock-to-fakie Board Stall=") && game.called("trick label rock-to-fakie Lip Stall="),
-          "Leaving the stall gives the labels back\n" + environment.all());
-    game.calls.clear();
-    game.pad_bits_now = 0x2000u;
-    ticks(host, environment, 1);
-    check(!game.called("trick record"), "B outside a stall asks nothing\n" + environment.all());
 }
 
 // reskate.strings: the text the game shows for its ids, by id or by #hash; checked before the game
@@ -5316,300 +9648,6 @@ void content_is_read_from_the_mod_folders() {
     check(files.size() == content::most_files, std::format("At most {} files, {} listed", content::most_files, files.size()));
 }
 
-void board_break_snaps_the_board_on_a_slam() {
-    TestEnvironment environment;
-    std::filesystem::remove_all(scratch / "storage" / "board-break");
-    auto& game = environment.fake;
-    const auto directory = scratch / "mods" / "board-break";
-    std::filesystem::remove_all(directory);
-    std::filesystem::copy(contrib_plugin("board-break"), directory,
-                          std::filesystem::copy_options::recursive);
-    write(directory / "sounds" / "heavy" / "snap.wav", wave_file(8000, 4000));
-    Host host(environment, Side::client);
-    host.apply({{"board-break", directory, "1", check_package_files(directory)}});
-    running(host, "board-break", environment);
-    check(host.run_console("boardbreak test"), "boardbreak test");
-    check(environment.printed("boardbreak: 31 passed, 0 failed") && !environment.printed("FAIL"),
-          "Board Break's own checks pass:\n" + printed_lines(environment) + environment.all());
-    check(game.called("board park board-break 4"), "The stretches are kept off every board\n" + environment.all());
-    // Riding, then a slam; set to always break, it goes.
-    check(host.run_console("boardbreak always 1") && environment.printed("boardbreak: always is 1"), "boardbreak always");
-    game.state = 100;
-    ticks(host, environment, 2);
-    game.state = 300;
-    game.wipe = 1;
-    ticks(host, environment, 1);
-    check(game.called("board board-break 3 -949.9 local"), "The real deck goes away\n" + environment.all());
-    check(game.called("sound board-break 8000 1.00 1.00 false"), "and the crack sounds\n" + environment.all());
-    environment.lines.clear();
-    check(host.run_console("boardbreak status") && environment.printed(", broken;"), "It is broken:\n" + printed_lines(environment));
-    // Riding again a moment later, it is a new board.
-    game.state = 100;
-    ticks(host, environment, 100);
-    environment.lines.clear();
-    check(host.run_console("boardbreak status") && environment.printed("the board is new (0% worn);"),
-          "Riding again it is whole and new:\n" + printed_lines(environment) + environment.all());
-    // Its panel, whose toggle switches it off; that is kept.
-    environment.panels_open = true;
-    ticks(host, environment, 10);
-    check(environment.panels.size() == 1 && environment.panels[0].title == "Board Break", "Its panel is built while the menu shows its page");
-    environment.actions = {plugin_ui::Action{"board-break", "Board Break", "on", false}};
-    ticks(host, environment, 10);
-    host.apply({});
-    host.apply({{"board-break", directory, "1", check_package_files(directory)}});
-    running(host, "board-break", environment);
-    environment.lines.clear();
-    check(host.run_console("boardbreak") && environment.printed("boardbreak: off;"), "Switched off, it stays off:\n" + printed_lines(environment));
-}
-
-// The FPV drone as a mod (contrib/plugins/fpv-drone): its own tests of the flight maths pass, and
-// over the fake world (flat ground at y = 0) it flies the camera, keeps the game off the input,
-// plays its motor, follows the skater and tells the session where it is, within its 2 ms a tick.
-// Hall of Meat as a mod (contrib/plugins/hall-of-meat): its own checks pass, and a bail fed through
-// physics_step shows the x-ray, hides the HUD corner, slows the game at a break and keeps the map's best.
-void hall_of_meat_scores_a_bail() {
-    TestEnvironment environment;
-    std::filesystem::remove_all(scratch / "storage" / "hall-of-meat");
-    auto& game = environment.fake;
-    Host host(environment, Side::client);
-    host.apply({contributed("hall-of-meat")});
-    running(host, "hall-of-meat", environment);
-    check(host.run_console("hallofmeat test"), "hallofmeat test");
-    check(environment.printed("hallofmeat: 19 passed, 0 failed") && !environment.printed("FAIL"),
-          "Hall of Meat's own checks pass:\n" + printed_lines(environment) + environment.all());
-    check(game.called("xray hall-of-meat on") && game.called("corner hall-of-meat off"), "It gets the x-ray and the HUD corner ready\n" + environment.all());
-    host.set_level("sanvan");
-    // A wipeout that breaks the head, then the body lying for two seconds.
-    const auto step = [&](bool wipeout, std::optional<bool> ragdoll, std::vector<PhysicsStep::Body> bodies) {
-        game.steps.push_back({environment.now, 1.0f / 60, wipeout, false, ragdoll, Vec3{0, 0, 0}, 0.0f, std::move(bodies)});
-        ticks(host, environment, 1);
-    };
-    step(true, true, {{"Head", 20, 0, false, false, true}});
-    for (int i = 0; i < 120; ++i) step(false, true, {});
-    check(game.called("corner hall-of-meat on"), "The card takes the HUD corner\n" + environment.all());
-    check(game.called("slow hall-of-meat 0.30"), "A break slows the game\n" + environment.all());
-    const auto& shapes = environment.layers.empty() ? std::vector<plugin_ui::Shape>{} : environment.layers[0].shapes;
-    check(std::any_of(shapes.begin(), shapes.end(), [](const auto& s) { return s.kind == plugin_ui::Shape::Kind::skeleton && s.colours[1] != 0; }) &&
-              std::any_of(shapes.begin(), shapes.end(), [](const auto& s) { return s.kind == plugin_ui::Shape::Kind::game_image && s.text == "thrasher"; }),
-          "The broken head shows on the x-ray, and the card with skate.'s wordmark");
-    // Standing up ends it; it is the map's first, so its best.
-    step(false, false, {});
-    ticks(host, environment, 200);
-    check(game.called("corner hall-of-meat off") && game.called("slow hall-of-meat 1.00"), "The corner and the speed are given back\n" + environment.all());
-    environment.lines.clear();
-    check(host.run_console("hallofmeat") && environment.printed("hallofmeat: on; this map's best ") && environment.printed("Meat (1 hits, 1 broken"),
-          "It says the map's best and the last bail:\n" + printed_lines(environment));
-}
-// Grind exits as a mod (contrib/plugins/grind-exits): its own checks pass, and RT held in a grind asks
-// for the heel side and keeps RT and the stick's lean from the game.
-void plugins_add_throwdown_modes() {
-    TestEnvironment environment;
-    auto& game = environment.fake;
-    Host host(environment, Side::client);
-    host.apply({script("modes", R"(
-        assert(reskate.throwdowns.mode{id = "duel", name = "Duel", description = "Beat the last total.", art = "Duel", flag = "duel", replaces = "skate",
-            players = {min = 1, max = 6, default = 2}, cursor_height = 99999})
-        assert(not pcall(reskate.throwdowns.mode, {id = "x", name = "X", flag = "two words"}), "a flag name")
-        assert(not pcall(reskate.throwdowns.mode, {id = "x", name = "X", replaces = "bowling"}), "a stock throwdown")
-        assert(not pcall(reskate.throwdowns.mode, {id = "x", name = "X", cursor_height = 200000}), "a cursor height")
-        assert(reskate.throwdowns.release_flag == nil and reskate.throwdowns.view == nil and reskate.throwdowns.one_up_view == nil,
-            "the old flag and view calls are gone")
-        assert(not pcall(reskate.on, "throwdown_mode", function() end), "and the old news event")
-        reskate.console.command("tdgone", "Removes the mode", function() reskate.throwdowns.remove_mode("duel") end)
-    )", R"("throwdowns", "console")")});
-    running(host, "modes", environment);
-    check(game.called("mode modes duel Duel") && game.modes.size() == 1, "The mode reaches the game\n" + environment.all());
-    const auto& mode = game.modes.front();
-    check(mode.players == 2 && mode.min_players == 1 && mode.max_players == 6 && mode.flag == "duel" && mode.art == "Duel" && mode.replaces == "skate" &&
-              mode.cursor_height == 99999,
-          "with its players, flag, art and cursor height");
-    check(host.run_console("tdgone") && game.called("remove mode modes duel"), "A mode can go");
-    host.apply({contributed("throwdown-modes-test")});
-    running(host, "throwdown-modes-test", environment);
-    check(game.called("mode throwdown-modes-test duel Duel") && game.called("mode throwdown-modes-test gates Gates"),
-          "The test plugin's two modes register\n" + environment.all());
-    // Its card clicked: it publishes the setup page, then its waiting card once the flag is down.
-    namespace kit = dingosdk::throwdowns::kit;
-    kit::post("throwdown-modes-test/gates", "open", {"9"});
-    ticks(host, environment, 1);
-    const auto setup = kit::documents_for("throwdown-modes-test/gates");
-    check(setup && setup->setup && setup->setup->rows.size() == 3 && setup->setup->timer.present, "Its setup page\n" + environment.all());
-    kit::post("throwdown-modes-test/gates", "flag_placed", {"9", "1", "2", "3", "0"});
-    ticks(host, environment, 1);
-    const auto waiting = kit::documents_for("throwdown-modes-test/gates");
-    check(waiting && !waiting->setup && waiting->waiting && waiting->waiting->can_start, "Its waiting card\n" + environment.all());
-    kit::post("throwdown-modes-test/gates", "start", {"9"});
-    ticks(host, environment, 1);
-    check(game.called("flag leave throwdown-modes-test"), "Start lets the flag go");
-}
-
-// The throwdown kit: a plugin registers a mode, publishes its documents (parsed into the store the
-// native UI reads), hears what the native UI posts, holds the native flag, keeps data files, opens a
-// dialog; and everything goes when it stops.
-// Fit Check as a mod (contrib/plugins/fit-check): its own checks pass, and V on the Board screen
-// turns the board until it has come round, eases the stick off when it turns too fast for the frames
-// wanted, and saves evenly spaced frames of one turn with the board's parts on its card, the
-// browsed deck in place of the worn one; the game's bloom is off while it turns.
-void fit_check_turns_the_board_and_saves_it() {
-    TestEnvironment environment;
-    std::filesystem::remove_all(scratch / "storage" / "fit-check");
-    auto& game = environment.fake;
-    const auto directory = scratch / "mods" / "fit-check";
-    std::filesystem::remove_all(directory);
-    std::filesystem::copy(contrib_plugin("fit-check"), directory,
-                          std::filesystem::copy_options::recursive);
-    Host host(environment, Side::client);
-    host.apply({{"fit-check", directory, "1", check_package_files(directory)}});
-    running(host, "fit-check", environment);
-    check(host.run_console("fitcheck test") && environment.printed("fitcheck: 10 passed, 0 failed") && !environment.printed("FAIL"),
-          "Fit Check's own checks pass:\n" + printed_lines(environment) + environment.all());
-    check(game.binds.contains("fit-check/fitcheck"), "V is bound");
-
-    // V in the world does nothing; on the Board screen, with a deck browsed, it turns the board.
-    game.presses = {{"fit-check", "fitcheck"}};
-    ticks(host, environment, 1);
-    check(game.capture_starts.empty(), "Not out of the menu");
-    game.menu_now = {true, false, {}};
-    game.grid_now = Game::MenuGrid{"deck_b", "Deck B", "Decks", {"deck_a", "deck_b"}, 2, 2};
-    game.board_now = {{"Deck", "deck_a", "Deck A"}, {"Wheels", "wheels_a", "Wheels A"}};
-    game.render_settings = {"PostProcess.BloomEnable", "Render.ShadowsEnable"};
-    game.presses = {{"fit-check", "fitcheck"}};
-    ticks(host, environment, 1);
-    check(game.capture_starts.size() == 1 && game.capture_starts[0].menu && game.capture_starts[0].left == 0.655f &&
-              game.capture_starts[0].skip == 45 && game.capture_starts[0].height == 640,
-          "The board's area of the menu is captured\n" + environment.all());
-    check(game.called("setting fit-check PostProcess.BloomEnable false") && !game.called("Render.ShadowsEnable"),
-          "Bloom is off while it turns, the shadow maps left\n" + environment.all());
-    ticks(host, environment, 1);
-    check(game.called("turn 0.50 2"), "The right stick is held half over\n" + environment.all());
-    // Its banner over the game, and its page saying what it is doing.
-    environment.panels_open = true;
-    ticks(host, environment, 10);
-    const auto banner = std::any_of(environment.layers.begin(), environment.layers.end(), [](const plugin_ui::Layer& layer) {
-        return std::any_of(layer.shapes.begin(), layer.shapes.end(), [](const auto& s) { return s.text.starts_with("RECORDING FIT CHECK"); });
-    });
-    check(banner, "The banner shows while it records\n" + environment.all());
-    check(environment.panels.size() == 1 && environment.panels[0].title == "Fit Check" && environment.panels[0].widgets.size() > 8,
-          std::format("Its page is built ({} panels, {} widgets)\n", environment.panels.size(),
-                      environment.panels.empty() ? 0 : environment.panels[0].widgets.size()) + environment.all());
-    environment.panels_open = false;
-
-    // Round in 100 frames, too few for 120 (4 s at 30): slower, and again.
-    game.capture_now.taken = 130;
-    ticks(host, environment, 1);
-    check(game.capture_starts.size() == 2 && game.capture_saves.empty(), "Too fast: started again\n" + environment.all());
-
-    // Round in 130: its 120 evenly spaced frames saved, the card with the browsed deck.
-    game.turning = 130;
-    game.capture_now.taken = 150;
-    ticks(host, environment, 1);
-    check(game.called("turn 0.46 2"), "The stick eased off to 0.5 x 0.92\n" + environment.all());
-    check(game.capture_saves.size() == 1, "Saved once it came round\n" + environment.all());
-    const auto& saved = game.capture_saves[0];
-    check(saved.frames.size() == 120 && saved.frames[0] == 0 && saved.frames[60] == 65 && saved.format == "gif" && saved.size == 512 &&
-              !saved.background && saved.solid,
-          "Evenly spaced frames of one turn, as a transparent GIF");
-    check(saved.path.starts_with("fit-checks/Deck-B-") && saved.path.ends_with(".gif"), "named after the deck: " + saved.path);
-    check(saved.card_title == "Board" && saved.card.size() == 2 && saved.card[0].second == "Deck B" && saved.card[1].second == "Wheels A",
-          "The card has the browsed deck and the worn wheels");
-    check(game.called("setting fit-check PostProcess.BloomEnable none") && game.turned == 0, "Bloom back and the stick let go\n" + environment.all());
-    game.capture_now = {"saved", 150, 150, true, "cut out by depth", saved.path};
-    ticks(host, environment, 1);
-    check(environment.logged("[fit-check] Saved Deck-B-") && environment.logged(".gif in the Fit Checks folder (cut out by depth)."),
-          "And it says where\n" + environment.all());
-
-    check(game.called("capture discard fit-check"), "Its pictures are let go once saved");
-    game.calls.clear();
-    // V on the Skaters screen with no grid: the skater; V again stops it.
-    game.grid_now.reset();
-    game.menu_now = {true, true, {}};
-    game.presses = {{"fit-check", "fitcheck"}};
-    ticks(host, environment, 1);
-    check(game.capture_starts.size() == 3 && game.capture_starts.back().left == 0.27f, "The skater's area\n" + environment.all());
-    game.presses = {{"fit-check", "fitcheck"}};
-    ticks(host, environment, 1);
-    check(game.called("capture discard fit-check") && game.turned == 0, "V again stops it\n" + environment.all());
-    check(host.run_console("fitcheck open") && game.called("reveal fit-check fit-checks"), "The folder is shown");
-}
-
-// Item Tabs as a mod (contrib/plugins/item-tabs): its own checks pass, and over an item grid the game
-// is kept from Tab and its letters; V and Enter put the highlighted item into a tab; Tab shows the
-// player's tabs in the grid (and keeps Q, E and Enter too); B wears the item on top, with its check;
-// Delete takes everything off; and all is given back when the grid closes.
-void item_tabs_keep_tabs_and_wear_on_top() {
-    TestEnvironment environment;
-    std::filesystem::remove_all(scratch / "storage" / "item-tabs");
-    auto& game = environment.fake;
-    game.pad.reset();
-    const auto directory = scratch / "mods" / "item-tabs";
-    std::filesystem::remove_all(directory);
-    std::filesystem::copy(contrib_plugin("item-tabs"), directory,
-                          std::filesystem::copy_options::recursive);
-    Host host(environment, Side::client);
-    host.apply({{"item-tabs", directory, "1", check_package_files(directory)}});
-    running(host, "item-tabs", environment);
-    check(host.run_console("itemtabs test") && environment.printed("itemtabs: 10 passed, 0 failed") && !environment.printed("FAIL"),
-          "Item Tabs' own checks pass:\n" + printed_lines(environment) + environment.all());
-    check(game.called("on top item-tabs []"), "Nothing on top yet\n" + environment.all());
-    const auto press = [&](int key) {
-        game.keys_held = {key};
-        ticks(host, environment, 1);
-        game.keys_held.clear();
-        ticks(host, environment, 1);
-    };
-    const auto kept = [&](std::initializer_list<int> keys) {
-        std::set<int> wanted(keys), now(game.kept_keys.begin(), game.kept_keys.end());
-        return wanted == now;
-    };
-
-    // Over a grid: Tab, V, R, B and Delete are kept from the game, and the stick clicks and View.
-    game.menu_now = {true, false, {}};
-    game.grid_now = Game::MenuGrid{"hat_a", "Hat A", "Headwear", {"hat_a", "hat_b"}, 2, 2};
-    ticks(host, environment, 2);
-    check(kept({9, 'V', 'R', 'B', 46}) && game.kept_buttons == 0xe0, "The grid's keys are kept from the game\n" + environment.all());
-
-    // A tab made at the console; V and Enter put the highlighted hat in it.
-    check(host.run_console("itemtabs make Hats") && environment.printed("itemtabs: tab Hats is number 1"), "A tab is made");
-    press('V');
-    press(13);
-    environment.lines.clear();
-    check(host.run_console("itemtabs") && environment.printed("1. Hats (folder): 1 item(s)"), "The hat is in it:\n" + printed_lines(environment));
-    game.pad = PadInput{0, 0, 0, 0, 0, 0, 0x2000, false}; // B closes the panel
-    ticks(host, environment, 1);
-    game.pad.reset();
-    ticks(host, environment, 1);
-
-    // Tab: the player's tabs, the grid showing the open one's items; Q, E and Enter are kept too.
-    press(9);
-    check(game.grid_shown && *game.grid_shown == std::vector<std::string>{"hat_a"}, "The grid shows the tab\n" + environment.all());
-    check(kept({9, 'V', 'R', 'B', 46, 'Q', 'E', 13}) && game.kept_buttons == 0x13e0, "and keeps Q, E, Enter, LB, RB and A\n" + environment.all());
-    const auto drawn = [&](std::string_view part) {
-        return std::any_of(environment.layers.begin(), environment.layers.end(), [&](const plugin_ui::Layer& layer) {
-            return std::any_of(layer.shapes.begin(), layer.shapes.end(), [&](const auto& s) { return s.text.find(part) != std::string::npos; });
-        });
-    };
-    check(drawn("Hats") && drawn("Game tabs"), "Its tab row is drawn\n" + environment.all());
-
-    // B: the hat on top, with its check; Delete: everything off.
-    press('B');
-    check(game.on_top_now == std::vector<std::string>{"hat_a"} && game.grid_marked == std::vector<std::string>{"hat_a"},
-          "B wears it on top, checked\n" + environment.all());
-    press(46);
-    check(game.on_top_now.empty() && game.grid_marked.empty(), "Delete takes it off\n" + environment.all());
-
-    // Kept: loaded again, the tab and its hat are still there.
-    host.apply({});
-    host.apply({{"item-tabs", directory, "1", check_package_files(directory)}});
-    running(host, "item-tabs", environment);
-    environment.lines.clear();
-    check(host.run_console("itemtabs") && environment.printed("1. Hats (folder): 1 item(s)"), "Kept:\n" + printed_lines(environment));
-
-    // The grid closes: everything given back.
-    press(9);
-    game.grid_now.reset();
-    ticks(host, environment, 2);
-    check(game.kept_keys.empty() && game.kept_buttons == 0 && !game.grid_shown, "Given back when the grid closes\n" + environment.all());
-}
 
 void plugins_drive_the_throwdown_kit() {
     namespace kit = dingosdk::throwdowns::kit;
@@ -5782,581 +9820,7 @@ void the_throwdowns_page_lists_the_stock_cards_and_plugin_modes() {
     check(again.revision() > before && again.definitions().size() == 3 && again.definitions()[0].id == "native.skate", "S.K.A.T.E. is back when it goes");
 }
 
-// The Filmer (contrib/plugins/filmer): an AI filmer follows a skater riding a carving line, then you film
-// someone, with your skater carrying the camcorder for the others; all within the 2 ms a tick a plugin has.
-// The FPS plugin (contrib/plugins/fps): its own checks pass; on foot it takes the camera at the head,
-// hides the skater and shows its pistol; a click shoots (a fire clip); back on the board, all of it
-// is given back.
-void fps_shoots_on_foot() {
-    TestEnvironment environment;
-    auto& game = environment.fake;
-    const std::string plugin = "fps";
-    Host host(environment, Side::client);
-    host.apply({contributed(plugin)});
-    running(host, plugin, environment);
-    check(host.run_console("fps test"), "fps test");
-    check(environment.logged("fps test: all"), "The FPS plugin's own checks pass\n" + environment.all());
-    check(game.called("viewmodel load fps pistol.rsvm"), "It loads its pistol\n" + environment.all());
-    game.input_open = true;
-    game.pad = std::nullopt; // the fake pad holds RT down
-    environment.local_skater = SkaterState{{0, 0.9f, 0}, 0, 0, 0, false, 0};
-    game.state = 504; // on foot
-    ticks(host, environment, 3);
-    check(game.called("camera fps"), "On foot, the view is the skater's eyes\n" + environment.all());
-    check(game.called("viewmodel show fps") && game.called("viewmodel play fps FPS_Pistol_Idle true"), "with the pistol in hand, idling\n" + environment.all());
-    check(game.kept_keys == std::vector<std::uint8_t>{'R', 9}, "R (the reload) and Tab (the score) are kept from the game");
-    game.keys_held = {1}; // the left mouse button
-    ticks(host, environment, 1);
-    game.keys_held = {};
-    ticks(host, environment, 1);
-    check(game.called("viewmodel play fps FPS_Pistol_Fire false"), "A click shoots\n" + environment.all());
-    game.state = 100; // riding
-    ticks(host, environment, 2);
-    check(game.called("viewmodel hide fps") && game.kept_keys.empty(), "On the board, the game's camera and keys are back\n" + environment.all());
-    check(!environment.logged(".lua:"), "No Lua errors\n" + environment.all());
-}
 
-// The FPS plugin's deathmatch: the authority's copy (here a dedicated server's) and two players'.
-// Both say hello and join; Ann shoots Bob in the head twice; the authority hurts, then kills him:
-// Bob's skater bails, Ann's hit is confirmed as a kill, everyone hears the kill and the score.
-void fps_deathmatch_kills_and_scores() {
-    TestEnvironment server, ann, bob;
-    server.session_now = {true, true, {{7, "Ann", false, true}, {8, "Bob", false, false}}};
-    ann.session_now = {true, true, {{7, "Ann", true, true}, {8, "Bob", false, false}}};
-    bob.session_now = {true, true, {{8, "Bob", true, false}, {7, "Ann", false, true}}};
-    Host server_host(server, Side::server), ann_host(ann, Side::client), bob_host(bob, Side::client);
-    server_host.apply({contributed("fps")});
-    ann_host.apply({contributed("fps")});
-    bob_host.apply({contributed("fps")});
-    // Input is open only for a click: the fake mouse moves a little on every read, which would turn
-    // Ann's aim off Bob while the test waits.
-    for (auto* player : {&ann, &bob}) {
-        player->fake.pad = std::nullopt;
-        player->fake.state = 504; // on foot
-        player->local_skater = SkaterState{{0, 0.9f, 0}, 0, 0, 0, false, 0};
-    }
-    // Bob stands 5 m in front of Ann's eyes (the fake head joint is at 0, 103, 0).
-    ann.fake.body_list = {Body{8, {BodyCapsule{0, {0, 103.0f, 5}, {0, 103.2f, 5}, 0.3f}, BodyCapsule{1, {0, 102.0f, 5}, {0, 102.9f, 5}, 0.3f}}}};
-    // What each sends, to whom it is for: the authority, everyone, or one player.
-    const std::pair<TestEnvironment*, std::uint64_t> players[] = {{&ann, 7}, {&bob, 8}};
-    const auto pump = [&](int count) {
-        for (int i = 0; i < count; ++i) {
-            for (const auto& [from, id] : players)
-                for (auto& bytes : std::exchange(from->sent, {})) {
-                    const auto to = wire::to_of(bytes);
-                    if (to == wire::authority) server.incoming.push_back({id, bytes});
-                    else
-                        for (const auto& [other, other_id] : players)
-                            if (other != from && (to == 0 || to == other_id)) other->incoming.push_back({id, bytes});
-                }
-            for (auto& bytes : std::exchange(server.sent, {})) {
-                const auto to = wire::to_of(bytes);
-                for (const auto& [player, id] : players)
-                    if (to == 0 || to == id) player->incoming.push_back({7, bytes});
-            }
-            ticks(server_host, server, 1);
-            ticks(ann_host, ann, 1);
-            ticks(bob_host, bob, 1);
-        }
-    };
-    const auto click = [&] {
-        ann.fake.keys_held = {1};
-        ann.fake.input_open = true;
-        pump(1);
-        ann.fake.input_open = false;
-        ann.fake.keys_held = {};
-        pump(12); // past the pistol's 0.14 s between shots
-    };
-    pump(120); // hellos answered, and past the 1.5 s a player is kept safe after joining
-    running(server_host, "fps", server);
-    check(ann.fake.called("camera fps") && bob.fake.called("camera fps"), "Both are in first person\n" + ann.all() + bob.all());
-    click();
-    check(!bob.fake.called("wipeout"), "One headshot hurts\n" + server.all() + bob.all());
-    click();
-    pump(4);
-    check(bob.fake.called("wipeout 3.0"), "The second kills: Bob bails\n" + server.all() + ann.all() + bob.all());
-    for (auto* environment : {&server, &ann, &bob}) check(!environment->logged(".lua:"), "No Lua errors\n" + environment->all());
-    // Ann's view of the match: a kill confirmed and the score (asked from her copy's console).
-    check(ann_host.run_console("fps status"), "fps status");
-    running(ann_host, "fps", ann);
-    running(bob_host, "fps", bob);
-}
-
-void filmer_follows_and_films() {
-    TestEnvironment environment;
-    auto& game = environment.fake;
-    const std::string plugin = "filmer";
-    Host host(environment, Side::client);
-    host.apply({contributed(plugin)});
-    running(host, plugin, environment);
-    SkaterTelemetry t;
-    t.skater = true;
-    t.physics_state = 100;
-    t.speed = 6;
-    game.telemetry = t;
-    environment.local_skater = SkaterState{{0, 0.9f, 0}, 0, 6, 0, false, 0};
-    host.set_level("sanvan");
-    const auto ride = [&](int count) {
-        for (int i = 0; i < count; ++i) {
-            auto& skater = *environment.local_skater;
-            static int step = 0;
-            skater.heading = 0.4f * std::sin(static_cast<float>(++step) * 0.012f);
-            skater.position[0] += std::sin(skater.heading) * 6.0f * 0.0167f;
-            skater.position[2] += std::cos(skater.heading) * 6.0f * 0.0167f;
-            game.telemetry->position = skater.position;
-            game.telemetry->heading = skater.heading * 57.29578f;
-            ticks(host, environment, 1);
-        }
-    };
-    check(host.run_console("filmer mode follow"), "filmer mode follow");
-    ride(900);
-    running(host, plugin, environment);
-    check(!environment.logged(".lua:"), "The Filmer follows without an error\n" + environment.all());
-    check(game.called("camera filmer"), "It shows its camera\n" + environment.all());
-    check(game.called("look filmer 1.00 100"), "with the VX look over the fisheye\n" + environment.all());
-    check(game.called("cycle filmer active"), "in the camera height cycle, on");
-    {
-        // Where the AI filmer's lens is: behind the skater (never in front), a filmer's distance off, low.
-        float x{}, y{}, z{};
-        bool found = false;
-        for (auto it = game.calls.rbegin(); it != game.calls.rend() && !found; ++it)
-            if (it->starts_with("camera filmer ")) found = static_cast<bool>(std::istringstream(it->substr(14)) >> x >> y >> z);
-        const auto& at = environment.local_skater->position;
-        const float heading = environment.local_skater->heading;
-        const float dx = x - at[0], dz = z - at[2];
-        const float away = std::sqrt(dx * dx + dz * dz), along = dx * std::sin(heading) + dz * std::cos(heading);
-        std::cout << "Filmer follow: the lens " << away << " m from the skater, " << along << " m along, " << y << " m up\n";
-        check(found && away > 0.8f && away < 6.0f && along < 0.0f && y > 0.0f && y < 1.5f,
-              "The AI filmer rides behind the skater, a filmer's distance off, low\n" + environment.all());
-    }
-    const auto follow_ms = status_of(host, plugin).tick_ms;
-    std::cout << "Filmer follow: " << follow_ms << " ms a tick (its budget is 2 ms)\n";
-    check(follow_ms < 2.0, "The Filmer follows within its 2 ms a tick");
-    // You film the skater ahead of you, holding the camcorder out for the others to see.
-    environment.lines.clear();
-    check(host.run_console("filmer mode film"), "filmer mode film");
-    ride(600);
-    running(host, plugin, environment);
-    check(!environment.logged(".lua:"), "You film without an error\n" + environment.all());
-    check(game.called("carry filmer right both") && game.called(" push others") && game.called("hide skater filmer on") &&
-              game.called("board hide filmer 2"),
-          "Your skater carries the camcorder for the others, and you, looking through it, do not see your skater or board\n" + environment.all());
-    check(game.called("hide filmer false false false stick true false true"), "The right stick and its click are the camera's");
-    const auto film_ms = status_of(host, plugin).tick_ms;
-    std::cout << "Filmer film: " << film_ms << " ms a tick\n";
-    check(film_ms < 2.0, "You film within the 2 ms a tick");
-    check(host.run_console("filmer slap") && environment.printed("Clip 1 marked"), "A slap marks a clip\n" + printed_lines(environment));
-    check(host.run_console("filmer mode off"), "filmer mode off");
-    ticks(host, environment, 30);
-    check(game.called("carry filmer none") && game.called("camera release filmer"), "Off: the camcorder put down and the camera given back\n" + environment.all());
-}
-
-void smokey_throwdowns_register_and_play_one_up() {
-    namespace kit = dingosdk::throwdowns::kit;
-    TestEnvironment environment;
-    auto& game = environment.fake;
-    const std::string plugin = "SmokeyDawg58-ReSkate_Throwdown";
-    Host host(environment, Side::client);
-    host.apply({contributed(plugin)});
-    running(host, plugin, environment);
-    // His challenge registry on the Throwdowns page: R.E.S.K.A.T.E. in S.K.A.T.E.'s place, 1-UP and his
-    // game modes after the stock cards, each with his donor card, colour, order and flag prefab.
-    check(game.modes.size() == 10, "His ten modes are on the Throwdowns page\n" + environment.all());
-    check(game.modes.front().id == "skate" && game.modes.front().replaces == "skate" && game.modes.front().card == "skate",
-          "R.E.S.K.A.T.E. takes S.K.A.T.E.'s place");
-    const auto registered = [&](const std::string& id) -> const ThrowdownMode& {
-        for (const auto& m : game.modes) if (m.id == id) return m;
-        throw std::runtime_error("no mode " + id);
-    };
-    check(registered("oneup").card == "spot" && registered("oneup").order == 1 && registered("oneup").name == "1-UP" &&
-              registered("oneup").flag == "World/ReSkate/Throwdowns/Flags/oneup_Placement",
-          "1-UP is one of his modes now");
-    check(registered("race").card == "spot" && registered("race").color == 0xff3434ffU && registered("race").order == 4 &&
-              registered("race").flag == "World/ReSkate/Throwdowns/Flags/race_Placement" && registered("race").cursor_height == 99999,
-          "Deathrace: his donor, colour, order, flag and a start flag that may stand on anything");
-    check(registered("tag").card == "skate" && registered("hide").card == "skate" && registered("jam").card == "jam" && registered("meat").card == "spot",
-          "His donor rule: tag-like modes S.K.A.T.E.'s card, Spot Jam Skate Jam's, the rest Spot Battle's");
-    SkaterTelemetry t;
-    t.skater = true;
-    t.position = {1, 2, 3};
-    t.physics_state = 100;
-    game.telemetry = t;
-    environment.local_skater = SkaterState{{1, 2, 3}, 0, 0, 0, false, 0};
-    environment.score_now = ScoreState{0, 1, false, {}, {}, false};
-    host.set_level("sanvan");
-    ticks(host, environment, 50); // its game layer loads a part a tick
-    running(host, plugin, environment);
-    check(game.kit_documents >= 5, "It publishes the kit's documents\n" + environment.all());
-    {
-        const auto idle = kit::documents_for(plugin + "/jam");
-        check(idle && !idle->hud.active && !idle->setup && !idle->waiting && !idle->panel.present, "Idle, no HUD and no pages");
-    }
-    check(!environment.logged(".lua:") && !environment.logged("tick failed"), "Idle ticks run clean\n" + environment.all());
-    // His rule checks (tdm test, his mode_rules_tests.cpp).
-    environment.lines.clear();
-    check(host.run_console("tdm test"), "tdm test");
-    check(environment.printed(" 0 failed") && environment.printed(" passed"), "His rule checks pass:\n" + printed_lines(environment));
-
-    const auto docs_of = [&](const std::string& key) {
-        const auto docs = kit::documents_for(key);
-        check(docs.has_value(), key + ": its documents are in the kit's store");
-        return *docs;
-    };
-    const auto flag_waiting = [&](const std::string& key, std::uint32_t id) { game.flag = {true, true, false, true, key, id}; };
-    struct Expect {
-        const char* mode;
-        const char* title;
-        const char* timer;
-        std::vector<std::string> rows;
-    };
-    const std::vector<Expect> expected{
-        {"jam", "Spot Jam", "Timer", {"area"}}, {"meat", "Hall of Meat", "Timer", {"area"}},
-        {"domination", "Domination", "Timer", {"capture-spots"}}, {"graffiti", "Graffiti", "Timer", {"area"}},
-        {"tag", "Skate Tag", "Timer", {"area"}}, {"infection", "Infection", "Timer", {"area"}},
-        {"hide", "Hide & Seek", "Duration", {"hide_time", "area"}}, {"skate", "R.E.S.K.A.T.E.", "Turn Timer", {"letters", "tricks", "zone"}},
-        {"race", "Deathrace", "Finish deadline", {}}};
-    std::uint32_t id = 101;
-    for (const auto& e : expected) {
-        const std::string mode = e.mode, key = plugin + "/" + mode;
-        id += 2;
-        // A card click: the kit begins the native flag with the stock setup page open, then says `open`.
-        check(game.throwdown_flag_begin(key, id, {6, 120, true, 0}), mode + ": the flag begins");
-        game.flag.placing = false;
-        kit::post(key, "open", {std::to_string(id)});
-        ticks(host, environment, 2);
-        auto docs = docs_of(key);
-        check(docs.setup && docs.setup->mode == key && docs.setup->title == e.title && docs.setup->timer.present &&
-                  docs.setup->timer.caption == e.timer && docs.setup->players.present && docs.setup->players.max == 6 && docs.setup->back == "BACK",
-              mode + ": his setup page\n" + environment.all());
-        std::vector<std::string> rows;
-        for (const auto& row : docs.setup->rows) rows.push_back(row.id);
-        check(rows == e.rows, mode + ": his setup rows (" + std::to_string(rows.size()) + ")");
-        if (mode == "jam") check(docs.setup->rows[0].kind == "button" && docs.setup->rows[0].label == "Set optional area", "Spot Jam's Area button");
-        if (mode == "skate")
-            check(docs.setup->rows[1].options.size() == 4 && docs.setup->rows[2].options.size() == 6 && docs.setup->rows[0].max == 7,
-                  "R.E.S.K.A.T.E.'s Letters, Tricks and Trick Zone");
-        kit::post(key, "setup_row", {"players", "3"});
-        ticks(host, environment, 2);
-        check(docs_of(key).setup->players.value == 3, mode + ": the Players row sets his capacity");
-        // Confirm, then the native flag placed.
-        kit::post(key, "setup_confirm", {"3", mode == "race" ? "120" : "300"});
-        game.flag.placing = true;
-        ticks(host, environment, 1);
-        flag_waiting(key, id);
-        kit::post(key, "flag_placed", {std::to_string(id), "1", "2", "3", "90"});
-        ticks(host, environment, 3);
-        docs = docs_of(key);
-        // Deathrace's route editor opens over its placed start flag: no waiting card until it closes.
-        check(mode == "race" ? !docs.waiting
-                             : docs.waiting && docs.waiting->mode == key && docs.waiting->title == e.title && docs.waiting->capacity == 3,
-              mode + ": his waiting card\n" + environment.all());
-        if (mode == "race") {
-            check(docs.hud.active && docs.hud.theme == "race" && docs.hud.editor.present && docs.hud.editor.title == "Deathrace builder" &&
-                      docs.hud.editor.prompts.size() == 11 && docs.hud.editor.info_title == "ROUTE INFO" && docs.hud.header.title == "DEATHRACE" &&
-                      docs.hud.header.frame_width == 704,
-                  "Deathrace's start gate opens his route editor\n" + environment.all());
-            // His route library: a route saved on this map, the load dialog (hold Start), a row picked.
-            game.files[plugin + "/routes/test_map/Loop.json"] =
-                R"({"format": "ReSkate Deathrace route", "version": 1, "id": 7, "name": "Loop", "map": "test_map", "settings": {)"
-                R"("duration_seconds": 120, "turn_seconds": 30, "strikes": 3, "radius": 6, "area_radius": 0, "corners": [],)"
-                R"("points": [[1, 2, 3], [1, 2, 23], [1, 2, 43]], "yaw_degrees": [0, 0, 0], "half_widths": [6, 6, 6],)"
-                R"("gate_types": ["required", "required", "required"], "arrow_roll_degrees": [], "pitch_degrees": [], "spawn": [1, 2, 3],)"
-                R"("has_spawn": true, "finish_gate": true, "trick_kinds": 15}})";
-            game.focus_now = {true, false, true};
-            game.pad_bits_now = 0u;
-            ticks(host, environment, 3);
-            game.pad_bits_now = 0x10u;
-            ticks(host, environment, 100);
-            check(game.dialog && game.dialog->id == "route-load" && game.dialog->title == "LOAD DEATHRACE ROUTE" && game.dialog->rows.size() == 1 &&
-                      game.dialog->rows[0].text == "Loop" && game.dialog->file.present && game.dialog->buttons[0].label == "Back to builder",
-                  "Hold Start: his route library\n" + environment.all());
-            game.pad_bits_now = 0u;
-            ticks(host, environment, 2);
-            kit::post_to(plugin, "dialog", {}, {"route-load", "row", "", "1", ""});
-            ticks(host, environment, 3);
-            {
-                const auto info = docs_of(key).hud.editor.info;
-                check(!info.empty() && info[0].first == "Required gates: 1" && info[1].first == "Finish gate: Placed", "The route is loaded\n" + environment.all());
-            }
-            // Tap Start: name and save it, then players can enroll.
-            game.pad_bits_now = 0x10u;
-            ticks(host, environment, 2);
-            game.pad_bits_now = 0u;
-            ticks(host, environment, 3);
-            check(game.dialog && game.dialog->id == "route-save" && game.dialog->title == "SAVE DEATHRACE ROUTE" && game.dialog->field.text == "Loop",
-                  "Tap Start: his save dialog\n" + environment.all());
-            kit::post_to(plugin, "dialog", {}, {"route-save", "save", "Loop Two", "0", ""});
-            ticks(host, environment, 3);
-            check(game.files.contains(plugin + "/routes/test_map/Loop Two.json") && game.called("dialog close " + plugin + " route-save"),
-                  "The route is saved as his JSON\n" + environment.all());
-            check(game.files[plugin + "/routes/test_map/Loop Two.json"].find("\"format\": \"ReSkate Deathrace route\"") != std::string::npos,
-                  "in his format");
-            {
-                const auto saved = docs_of(key);
-                check(saved.waiting && saved.waiting->title == e.title && saved.waiting->capacity == 3 && saved.waiting->can_start &&
-                          !saved.hud.editor.present,
-                      "A saved route closes the editor: his waiting card, and it can start\n" + environment.all());
-            }
-            game.focus_now = {};
-            game.pad_bits_now.reset();
-        } else {
-            if (mode == "domination") check(host.run_console("tdm point"), "his Domination needs a spot: `mode point` where the skater is");
-            ticks(host, environment, 2);
-            check(docs_of(key).waiting->can_start, mode + ": the host can start\n" + environment.all());
-            kit::post(key, "start", {std::to_string(id)});
-            ticks(host, environment, 400);
-            const auto ms = status_of(host, plugin).tick_ms;
-            std::cout << "SmokeyDawg58 " << mode << ": " << ms << " ms a tick playing (its budget is 2 ms)\n";
-            check(ms < 2, mode + ": within its time");
-            docs = docs_of(key);
-            const auto& hud = docs.hud;
-            check(hud.active && hud.theme == mode && !docs.waiting, mode + ": Start plays it alone\n" + environment.all());
-            check(mode == "skate" ? hud.header.title.empty() && hud.card.present && hud.layout == "bottom"
-                                  : hud.header.title == e.title && hud.counters.size() == 2 && hud.counters[0].starts_with("LEADER"),
-                  mode + ": his HUD's title and score block");
-            check(hud.board.present && !hud.results.present
-                      ? hud.board.title == "LEADERBOARD" && hud.board.rows.size() == 1 && hud.board.rows[0].self
-                      : hud.results.present && hud.results.title == std::string(e.title) + " RESULTS",
-                  mode + ": his leaderboard\n" + environment.all());
-            if (!hud.results.present)
-                check(docs.panel.present && docs.panel.title == e.title && docs.panel.players.size() == 1 && docs.panel.settings.size() == 3,
-                      mode + ": his Throwdown Panel");
-            check(kit::match().markers || hud.results.present, mode + ": the match keeps the session markers");
-        }
-        running(host, plugin, environment);
-        check(!environment.logged(".lua:") && !environment.logged("tick failed") && !environment.logged("failed:"),
-              mode + " runs without errors\n" + environment.all());
-        kit::post(key, "quit", {});
-        ticks(host, environment, 3);
-        game.flag = {};
-        ticks(host, environment, 2);
-        docs = docs_of(key);
-        check(!docs.hud.active && !docs.waiting, mode + ": Quit ends it\n" + environment.all());
-    }
-    // 1-UP: a practice match, alone at its flag.
-    const std::string oneup = plugin + "/oneup";
-    check(game.throwdown_flag_begin(oneup, 501, {4, 120, true, 0}), "1-UP's flag begins");
-    game.flag.placing = false;
-    kit::post(oneup, "open", {"501"});
-    ticks(host, environment, 2);
-    auto docs = docs_of(oneup);
-    check(docs.setup && docs.setup->title == "1-UP" && docs.setup->timer.value == 20 && docs.setup->timer.max == 120, "1-UP's setup page\n" + environment.all());
-    kit::post(oneup, "setup_row", {"players", "1"});
-    kit::post(oneup, "setup_confirm", {"1", "20"});
-    game.flag.placing = true;
-    ticks(host, environment, 1);
-    flag_waiting(oneup, 501);
-    kit::post(oneup, "flag_placed", {"501", "1", "2", "3", "0"});
-    ticks(host, environment, 5);
-    docs = docs_of(oneup);
-    check(docs.waiting && docs.waiting->title == "1-UP" && docs.waiting->can_start && docs.waiting->capacity == 1, "1-UP's waiting card\n" + environment.all());
-    kit::post(oneup, "start", {"501"});
-    bool played = false;
-    for (int i = 0; i < 600 && !played; ++i) {
-        ticks(host, environment, 1);
-        docs = docs_of(oneup);
-        played = docs.hud.active && docs.hud.clock.present && docs.hud.clock.ticking;
-    }
-    const auto& hud = docs.hud;
-    check(played && hud.theme == "oneup" && hud.header.title == "1-UP" && hud.counters.size() == 2 && hud.counters[0].starts_with("TARGET") &&
-              hud.board.present && hud.board.variant == "stamps" && hud.board.rows.size() == 1 && hud.board.rows[0].marks.size() == 3 &&
-              hud.board.title.ends_with("'S TURN"),
-          "1-UP's practice plays, his score HUD up\n" + environment.all());
-    check(docs.panel.present && docs.panel.title == "1-UP" && kit::match().markers, "1-UP's panel and markers");
-    std::cout << "SmokeyDawg58 1-UP: " << status_of(host, plugin).tick_ms << " ms a tick playing\n";
-    check(status_of(host, plugin).tick_ms < 2, "1-UP within its time");
-    kit::post(oneup, "quit", {});
-    ticks(host, environment, 3);
-    game.flag = {};
-    ticks(host, environment, 2);
-    check(!docs_of(oneup).hud.active, "1-UP's Quit ends it\n" + environment.all());
-    running(host, plugin, environment);
-    check(!environment.logged(".lua:") && !environment.logged("tick failed"), "1-UP runs without errors\n" + environment.all());
-    // His ReSkate-menu 1-UP card, as the plugin's page: Place 1-Up here, then its lobby, then Exit.
-    environment.panels_open = true;
-    environment.shown = plugin;
-    ticks(host, environment, 5);
-    using K = plugin_ui::Widget::Kind;
-    check(!environment.panels.empty() && environment.panels[0].page && environment.panels[0].title == "1-UP" &&
-              environment.panels[0].widgets[0].kind == K::card && environment.panels[0].widgets[0].text == "1-UP",
-          "His 1-UP card on the plugin's page\n" + environment.all());
-    environment.actions = {plugin_ui::Action{plugin, "1-UP", "place", false}};
-    ticks(host, environment, 30);
-    const auto heading = [&] {
-        for (const auto& w : environment.panels[0].widgets) if (w.kind == K::heading) return w.text;
-        return std::string{};
-    };
-    {
-        std::string widgets;
-        for (const auto& w : environment.panels[0].widgets) widgets += w.text + " | " + w.help + "\n";
-        check(heading() == "READY UP", "Place 1-Up here opens its lobby: " + heading() + "\n" + widgets + environment.all());
-    }
-    environment.actions = {plugin_ui::Action{plugin, "1-UP", "exit", false}};
-    ticks(host, environment, 30);
-    check(heading().empty(), "and Exit 1-Up leaves it");
-    environment.panels_open = false;
-    // His console verbs, under tdm.
-    check(host.run_console("tdm help"), "tdm help");
-    check(!environment.logged(".lua:"), "tdm help answers\n" + environment.all());
-}
-
-void grind_exits_pick_the_side() {
-    TestEnvironment environment;
-    std::filesystem::remove_all(scratch / "storage" / "grind-exits");
-    auto& game = environment.fake;
-    Host host(environment, Side::client);
-    host.apply({contributed("grind-exits")});
-    running(host, "grind-exits", environment);
-    check(host.run_console("grindexit test"), "grindexit test");
-    check(environment.printed("grindexit: 11 passed, 0 failed") && !environment.printed("FAIL"),
-          "Grind exits' own checks pass:\n" + printed_lines(environment) + environment.all());
-    check(host.run_console("grindexit stance goofy"), "grindexit stance");
-    // The board travels along (1, 3) (the fake's board velocity), whose left is (0.95, -0.32); the
-    // root's right axis points that way, and a goofy skater riding normal has the toes there.
-    environment.local_skater = SkaterState{{0, 0, 0}, 0, 3, 0, false, 0};
-    environment.local_skater->right = Vec3{1, 0, 0};
-    game.pad = PadInput{};
-    game.state = 100;
-    ticks(host, environment, 2);
-    game.state = 400; // grinding
-    ticks(host, environment, 2);
-    game.pad->right_trigger = 1;
-    ticks(host, environment, 2);
-    check(game.called("launch grind-exits grind -1.80"), "RT asks for the heel side, the right of travel\n" + environment.all());
-    check(game.called("hide grind-exits false true true"), "and keeps RT and the stick's lean from the game\n" + environment.all());
-    const std::array<float, 2> travel{0.316f, 0.949f};
-    game.launches.push_back({"grind", {1.708f, 2, -0.569f}, {-1.708f, 2, 0.569f}, travel, 3.2f, "applied", "grind-exits"});
-    game.launches.push_back({"ollie", {0, 3, 4}, {0, 3, 4}, travel, 4, "none", ""});
-    ticks(host, environment, 1);
-    game.pad->right_trigger = 0;
-    ticks(host, environment, 10);
-    check(game.called("launch grind-exits grind none") && game.called("hide grind-exits false false false"), "Let go, the game's own again");
-    environment.lines.clear();
-    check(host.run_console("grindexit") && environment.printed("seen: 1, sides set: 1. Last: right of travel (toe_heel)"),
-          "It counts the pop out of the grind, not the ollie:\n" + printed_lines(environment));
-}
-void fpv_drone_flies_and_follows() {
-    TestEnvironment environment;
-    std::filesystem::remove_all(scratch / "storage" / "fpv-drone");
-    auto& game = environment.fake;
-    environment.session_now = {true, false, {{1, "Me", true, true, false}, {2, "Other", false, false, false}}};
-    Host host(environment, Side::client);
-    host.apply({contributed("fpv-drone")});
-    running(host, "fpv-drone", environment);
-    check(host.run_console("fpv test"), "fpv test");
-    ticks(host, environment, 150); // one test every 50 ms
-    check(environment.printed("fpv test: 27 passed, 0 failed") && !environment.printed("FAIL"),
-          "The drone's own tests pass:\n" + printed_lines(environment) + environment.all());
-    running(host, "fpv-drone", environment);
-    // No level: it does not take off.
-    environment.lines.clear();
-    check(host.run_console("fpv fly") && environment.printed("fpv: Load into a level to fly."), "No flight without a level");
-    host.set_level("sanvan");
-    environment.local_skater = SkaterState{{0, 0, 0}, 0, 0, 0, false, 0};
-    environment.lines.clear();
-    check(host.run_console("fpv fly") && environment.printed("fpv: flying."), "fpv fly:\n" + printed_lines(environment));
-    // The fake's keys: full right, half forward, the mouse moving, boost. It must keep off the ground.
-    environment.sent.clear();
-    ticks(host, environment, 600);
-    running(host, "fpv-drone", environment);
-    check(game.called("camera fpv-drone") && game.called("capture fpv-drone on"), "It flies the camera and keeps the game off the input\n" + environment.all());
-    check(game.called("sound fpv-drone motor"), "Its motor plays\n" + environment.all());
-    check(game.called("outfit fpv-drone eyewear Own_EyewearGlasses_Gen_SunglassesVisorLarge_00001"), "The pilot puts on goggles");
-    check(game.called("hud fpv-drone on"), "and the game's HUD is hidden");
-    check(environment.sent.size() >= 100 && environment.sent.size() <= 140, "It tells the session where it is about 12 times a second: " +
-          std::to_string(environment.sent.size()));
-    const auto flying_ms = status_of(host, "fpv-drone").tick_ms;
-    const auto flying_message = environment.sent[5];
-    environment.lines.clear();
-    check(host.run_console("fpv status") && environment.printed("fpv: fly, "), "fpv status:\n" + printed_lines(environment));
-    // Follow me, behind a skater riding along +Z.
-    check(host.run_console("fpv follow"), "fpv follow");
-    for (int i = 0; i < 600; ++i) {
-        environment.local_skater->position[2] += 5 * 0.0167f;
-        environment.local_skater->speed = 5;
-        ticks(host, environment, 1);
-    }
-    running(host, "fpv-drone", environment);
-    const auto following_ms = status_of(host, "fpv-drone").tick_ms;
-    const auto& last = game.calls;
-    const auto camera = std::find_if(last.rbegin(), last.rend(), [](const auto& c) { return c.starts_with("camera fpv-drone "); });
-    check(camera != last.rend(), "Following flies the camera");
-    float x{}, y{}, z{};
-    std::istringstream words(camera->substr(std::string_view("camera fpv-drone ").size()));
-    check(static_cast<bool>(words >> x >> y >> z), "the camera's position: " + *camera);
-    const float skater_z = environment.local_skater->position[2];
-    check(y > 0.5f && z < skater_z - 1 && z > skater_z - 12, std::format("The drone is behind the skater ({:.1f}, {:.1f}, {:.1f}), the skater at z {:.1f}",
-          x, y, z, skater_z));
-    environment.lines.clear();
-    game.calls.clear();
-    check(host.run_console("fpv stop") && environment.printed("fpv: landed."), "fpv stop");
-    ticks(host, environment, 120);
-    check(game.called("camera release fpv-drone") && game.called("outfit clear fpv-drone eyewear") && game.called("hud fpv-drone off"),
-          "Landing gives the camera, the eyewear and the HUD back\n" + environment.all());
-    std::cout << std::format("fpv-drone: {:.3f} ms a tick flying, {:.3f} ms following (its budget is 2 ms)\n", flying_ms, following_ms);
-    check(flying_ms < 2 && following_ms < 2, "It stays within its time");
-    // Another player's drone: a marker, a tag on their nametag and their motor; gone once not heard from.
-    game.calls.clear();
-    environment.incoming.push_back({2, flying_message});
-    ticks(host, environment, 2);
-    check(game.called("tag fpv-drone 2 FLYING DRONE") && game.called("sound fpv-drone motor"), "Their drone is tagged and heard\n" + environment.all());
-    const bool marked = std::any_of(environment.layers.begin(), environment.layers.end(), [](const auto& layer) {
-        return std::any_of(layer.shapes.begin(), layer.shapes.end(), [](const auto& shape) { return shape.text.find(" m") != std::string::npos; });
-    });
-    check(marked, "and marked with how far it is");
-    ticks(host, environment, 120);
-    check(game.called("tag fpv-drone 2  ") && game.called("stop sound fpv-drone"), "Not heard from, it is gone\n" + environment.all());
-    environment.panels_open = true;
-    ticks(host, environment, 5);
-    check(environment.panels.size() == 1 && environment.panels[0].page && environment.panels[0].widgets[0].kind == plugin_ui::Widget::Kind::tabs &&
-              environment.panels[0].widgets[0].choices.size() == 5,
-          "Its page, with its five tabs, is built while the menu shows it: " + std::to_string(environment.panels.size()));
-    environment.actions = {plugin_ui::Action{"fpv-drone", "FPV Drone", "tabs", false, 0, 4}};
-    ticks(host, environment, 10);
-    check(environment.panels[0].widgets[0].chosen == 4 && environment.panels[0].widgets[1].text == "GOGGLE DISPLAY",
-          "and a tab picked shows its part");
-    environment.panels_open = false;
-}
-
-void reskate_hostile_is_stopped_or_refused_every_time() {
-    TestEnvironment environment;
-    Host host(environment, Side::client);
-    host.apply({contributed("reskate-hostile")});
-    running(host, "reskate-hostile", environment);
-    struct Case { const char* attack; bool stops; int ticks; bool trick = false; bool panels = false; };
-    const Case cases[] = {
-        {"loop", true, 0}, {"caught-loop", true, 0}, {"tick-loop", true, 1}, {"memory", true, 0},
-        {"caught-memory", true, 0}, {"huge-string", true, 0}, {"buffer", true, 0}, {"coroutines", true, 0},
-        {"errors", true, 10}, {"slow", true, 60 * 5}, {"log-flood", false, 1}, {"timers", false, 1},
-        {"recursion", false, 1}, {"escapes", false, 1}, {"teleport-spam", false, 1}, {"raycast-flood", false, 1}, {"trick-loop", true, 0, true}, {"draw-flood", false, 2}, {"toast-spam", false, 1},
-        {"sound-spam", false, 1}, {"message-flood", false, 1}, {"panel-loop", true, 2, false, true},
-        {"chat-spam", false, 1}, {"edit-spam", false, 1}, {"travel-spam", false, 1}, {"web-elsewhere", false, 1},
-        {"bind-spam", false, 1}, {"screen-loop", true, 10}, {"notice-spam", false, 1}, {"notice-spoof", false, 1},
-        {"freeze-spam", false, 1}, {"server-spoof", false, 1}, {"picture-escape", false, 20}, {"clip-garbage", false, 1}, {"outfit-anywhere", false, 1},
-        {"throwdown-spam", false, 1},
-    };
-    for (const auto& item : cases) {
-        check(host.reload("reskate-hostile").find("reloaded") != std::string::npos, std::string("reloads before ") + item.attack);
-        check(host.run_console(std::string("hostile ") + item.attack), item.attack);
-        ticks(host, environment, item.ticks);
-        if (item.trick) host.trick({TrickNews::Kind::landed, 100, 1});
-        if (item.panels) {
-            environment.panels_open = true;
-            ticks(host, environment, item.ticks);
-            environment.panels_open = false;
-        }
-        const auto state = status_of(host, "reskate-hostile").state;
-        check((state == "stopped") == item.stops, std::string(item.attack) + " left it " + state + "\n" + environment.all());
-    }
-    check(!environment.printed("ESCAPED"), "No attack got out:\n" + printed_lines(environment));
-    check(environment.printed("hostile escapes: 17 of 17 refused"), "and every escape was tried\n" + printed_lines(environment));
-    host.reload("reskate-hostile");
-    host.run_console("hostile slow-unload");
-    const auto start = std::chrono::steady_clock::now();
-    host.switch_off("reskate-hostile");
-    const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    check(ms < 500, "An unload handler that never ends is cut off: " + std::to_string(ms) + " ms");
-}
 }
 
 // A mod's plugin runs only from a package Thunderstore lists as a plugin: one disguised as a
@@ -6440,25 +9904,27 @@ void thunderstore_says_which_packages_run_plugins() {
 #include "exclusion_facts_host_fixture.inc"
 
 int main() {
-    unsigned skipped = 0;
-    const auto run = [&](void (*test)()) {
-        try {
-            test();
-        } catch (const Absent& absent) {
-            ++skipped;
-            std::cout << "skipped: contrib/plugins/" << absent.id << " is not on this machine\n";
-        }
-    };
+    const auto run = [](void (*test)()) { test(); };
     try {
         scratch = std::filesystem::temp_directory_path() / "reskate-plugin-tests";
         std::filesystem::remove_all(scratch);
         run(a_manifest_says_what_a_plugin_is);
+        run(a_variant_can_wait_for_the_next_launch);
+        run(a_plugin_holds_a_trainer_preset);
+        run(the_skater_surface_sound_is_set_for_some_fields);
+        run(the_time_of_day_and_world_controls_are_read);
+        run(ui_value_reservations_enforce_limits_and_collisions);
+        run(plugins_publish_only_their_own_ui_values);
         run(plugin_approval_follows_the_plugins_own_files);
         run(an_approved_plugin_runs_only_the_source_snapshot_it_was_shown);
+        run(traffic_vehicles_are_permissioned_bounded_and_released);
         run(measured_contact_host_fixture_v1);
         run(plugins_own_typed_bodies_and_acknowledge_measured_results);
         run(plugins_pipeline_native_steps_and_select_owned_receipts);
         run(plugins_can_inspect_later_partial_failure_without_acknowledging_unmeasured_head);
+        run(plugins_read_how_many_commands_a_body_holds_pending);
+        run(plugins_command_every_step_when_the_tick_precedes_the_synchronizer);
+        run(plugins_reuse_their_own_parked_bodies);
         run(native_body_permission_and_client_boundary_are_enforced);
         run(body_prepare_host_fixture_v1);
         run(owned_body_batches_are_permissioned_opaque_and_transactional);
@@ -6469,32 +9935,77 @@ int main() {
         run(owned_body_batches_share_actual_and_logical_query_limits);
         run(effects_require_resident_roots);
         run(expired_effects_return_their_quota);
+        run(game_effects_need_their_own_permission);
         run(plugins_render_private_effects);
         run(failed_plugin_startup_releases_effects);
         run(plugins_track_effect_lifetimes);
         run(physics_steps_include_optional_geometry);
+        run(physics_claims_are_bounded_and_exclusive);
+        run(marker_consumers_do_not_replay_or_steal_operations);
+        run(plugins_control_only_claimed_object_physics);
+        run(moving_edges_keep_their_authored_identity);
+        run(object_contact_queries_are_owned_and_budgeted);
         run(a_plugin_loads_ticks_runs_its_commands_and_unloads);
         run(a_permission_must_be_declared);
+        run(a_score_line_needs_its_own_permission);
+        run(a_score_line_is_checked_before_the_game_sees_it);
+        run(a_score_line_refusal_comes_back_to_the_plugin);
+        run(one_plugins_score_line_shows_at_a_time);
+        run(plugins_choose_stand_ins);
+        run(plugins_read_and_hide_other_players_items);
+        run(plugins_add_chat_commands);
         run(thunderstore_says_which_packages_run_plugins);
         run(command_names_are_checked);
         run(storage_is_kept_across_loads_and_has_a_quota);
         run(packages_json_and_modules);
         run(the_sandbox_holds);
         run(a_runaway_plugin_is_stopped_and_the_rest_go_on);
+        run(a_slow_call_is_said_and_a_hung_one_stopped);
+        run(a_steam_id_reaches_the_game_exactly);
+        run(reskates_own_reading_is_not_a_plugins_time);
         run(a_plugin_over_its_time_budget_is_stopped);
+        run(the_player_sets_how_strict_the_limits_are);
         run(a_plugin_reloads_when_its_files_change);
         run(the_skater_can_be_read_moved_and_the_world_probed);
+        run(teleport_equipment_choices_keep_permissions_and_host_limits);
         run(plugins_distinguish_clear_unavailable_and_hit_world_probes);
         run(tricks_reach_plugins_that_ask_for_them);
         run(plugins_draw_on_the_overlay);
         run(plugins_draw_pictures);
+        run(plugins_draw_meshes_marks_and_data_pictures);
+        run(a_manifest_names_its_fonts);
+        run(plugins_draw_text_in_their_own_fonts);
+        run(a_plugin_sets_a_speedometer_in_its_own_digits);
+        run(glyph_pages_are_sized_filled_and_let_go);
+        run(plugins_manage_files_and_granted_folders);
+        run(plugins_compose_pictures_from_steps);
+        run(plugins_list_and_unpack_zip_files);
+        run(the_zip_reader_lists_and_unpacks_a_file);
+#ifdef _WIN32
+        run(the_picture_renderer_draws_what_it_is_told);
+        run(windows_reads_a_fonts_metrics_and_glyphs);
+#endif
+        run(plugins_make_richer_web_requests);
+        run(plugins_draw_the_games_map);
         run(plugins_place_world_entities);
+        run(plugins_place_set_pieces);
+        run(plugins_show_a_skater_copy);
         run(plugins_have_what_a_prop_hunt_needs);
+        run(plugins_write_normalized_controllers);
+        run(controller_reports_preserve_non_controls);
+        run(plugins_read_flip_state);
+        run(plugins_read_frames_and_hold_gameplay_options);
+#ifdef _WIN32
+        run(animation_values_require_occupied_typed_local_pages);
+        run(animation_values_are_found_in_memory_by_their_descriptors);
+#endif
         run(plugins_reach_cruise_and_read_the_mouse);
+        run(plugins_set_the_flip_speed);
         run(plugins_show_a_viewmodel);
-        run(fps_shoots_on_foot);
-        run(fps_deathmatch_kills_and_scores);
         run(plugins_carry_and_take_a_step_in_the_camera_cycle);
+        run(screen_shader_files_are_checked);
+        run(plugins_run_a_screen_shader);
+        run(plugins_run_a_world_shader);
         run(plugins_read_joints_and_tune_physics);
         run(plugins_type_and_use_the_room);
         run(plugins_read_menu_pose);
@@ -6502,51 +10013,43 @@ int main() {
         run(plugins_touch_hide_and_ray_at_players);
         run(plugins_use_the_games_clips);
         run(plugins_edit_clips);
-        run(animator_studio_records_and_saves);
         run(plugins_server_copies_are_the_authority);
         run(plugins_server_copies_spawn_park_mods);
         run(plugins_server_copies_hide_players);
         run(plugins_server_copies_see_roles);
         run(plugins_server_copies_show_cards_and_polls);
         run(plugins_animate_the_skater);
+        run(plugins_preload_clips_and_sounds);
         run(plugins_play_their_own_sounds);
+        run(plugins_play_ima_adpcm_sounds);
+        run(plugins_play_any_number_of_different_sounds);
         run(plugins_have_menu_panels);
         run(plugins_have_pages);
+        run(plugins_spatialize_the_station);
         run(plugins_play_sounds_and_read_the_mods);
+        run(plugins_read_item_origins_and_favorites);
         run(plugins_follow_the_session_and_message_each_other);
         run(plugins_call_and_hear_each_other);
         run(web_requests_go_only_to_listed_domains);
         run(game_menu_distinguishes_unknown_from_closed);
         run(the_wider_set_reaches_the_game);
+        run(preview_board_material_scope);
         run(declared_board_colours_through_the_api);
         run(key_names_become_binds);
         run(level_events_reach_plugins);
+        run(plugins_know_what_menu_is_up);
         run(timers_run_when_due);
         run(a_package_with_a_program_or_on_the_wrong_side_is_not_loaded);
         run(discovery_finds_the_plugins_among_the_mods_left_on);
         run(discovery_can_recheck_sources_when_mod_metadata_is_unchanged);
-        run(blood_renders_an_impact_through_the_host);
-        run(reskate_test_passes_its_own_checks);
-        run(road_rash_marks_the_skater_as_it_bails);
-        run(dual_stick_edits_the_companions_settings);
-        run(rock_to_fakie_relabels_and_records_the_stall);
+        run(a_servers_plugin_runs_only_on_servers_that_require_it);
         run(plugins_change_the_games_text);
         run(a_plugin_reads_the_content_folder_it_names);
         run(content_is_read_from_the_mod_folders);
-        run(board_break_snaps_the_board_on_a_slam);
-        run(fpv_drone_flies_and_follows);
-        run(hall_of_meat_scores_a_bail);
-        run(grind_exits_pick_the_side);
-        run(smokey_throwdowns_register_and_play_one_up);
-        run(filmer_follows_and_films);
         run(plugins_drive_the_throwdown_kit);
-        run(fit_check_turns_the_board_and_saves_it);
-        run(item_tabs_keep_tabs_and_wear_on_top);
         run(the_throwdowns_page_lists_the_stock_cards_and_plugin_modes);
-        run(plugins_add_throwdown_modes);
-        run(reskate_hostile_is_stopped_or_refused_every_time);
         std::filesystem::remove_all(scratch);
-        std::cout << "plugin tests passed" << (skipped ? " (" + std::to_string(skipped) + " skipped)" : std::string()) << "\n";
+        std::cout << "plugin tests passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "plugin test failed: " << error.what() << '\n';

@@ -132,11 +132,16 @@ std::optional<std::string> relative_in_mod(const Root& root, const std::vector<s
 }
 
 // "Team-Map-1.2.3" (a zip downloaded from Thunderstore) installs as Team-Map,
-// the folder the launcher's own Thunderstore installs use.
+// the folder the launcher's own Thunderstore installs use. So does
+// "Team-Map-1.2.3 (1)", the name a browser gives the same zip saved again.
 std::string without_version(std::string name) {
-    const auto dash = name.rfind('-');
+    auto end = name.size();
+    if (const auto open = name.rfind('('); open != std::string::npos && end - open > 2 && name.back() == ')' &&
+        name.find_first_not_of("0123456789", open + 1) == end - 1)
+        end = open && name[open - 1] == ' ' ? open - 1 : open;
+    const auto dash = name.rfind('-', end);
     if (dash == std::string::npos || dash == 0) return name;
-    const std::string_view version(name.data() + dash + 1, name.size() - dash - 1);
+    const std::string_view version(name.data() + dash + 1, end - dash - 1);
     if (std::count(version.begin(), version.end(), '.') != 2 || version.empty() || version.front() == '.' ||
         version.back() == '.' || version.find("..") != std::string_view::npos ||
         version.find_first_not_of("0123456789.") != std::string_view::npos) return name;
@@ -212,15 +217,26 @@ void check_free_space(const fs::path& mods, std::uint64_t needed) {
         fail("This mod needs " + std::to_string(needed >> 20) + " MB, more than the drive has free.");
 }
 
-void recycle(const fs::path& path) {
-    std::wstring from = path.wstring();
+// Moves the folders to the Recycle Bin in one shell operation. False when the shell stopped
+// short: it stops at the first that will not go, and what went before it is gone.
+bool recycle_all(const std::vector<fs::path>& paths) {
+    std::wstring from;
+    for (const auto& path : paths) {
+        from += path.wstring();
+        from.push_back(L'\0');
+    }
     from.push_back(L'\0'); // SHFileOperation takes a double-terminated list.
     SHFILEOPSTRUCTW operation{};
     operation.wFunc = FO_DELETE;
     operation.pFrom = from.c_str();
     operation.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT | FOF_NOERRORUI;
-    if (SHFileOperationW(&operation) != 0 || operation.fAnyOperationsAborted)
-        fail("Could not move " + utf8(path.filename().wstring()) + " to the Recycle Bin. Close anything using its files and try again.");
+    return SHFileOperationW(&operation) == 0 && !operation.fAnyOperationsAborted;
+}
+std::string recycle_failure(const fs::path& path) {
+    return "Could not move " + utf8(path.filename().wstring()) + " to the Recycle Bin. Close anything using its files and try again.";
+}
+void recycle(const fs::path& path) {
+    if (!recycle_all({path})) fail(recycle_failure(path));
 }
 
 class Staging {
@@ -617,6 +633,33 @@ void remove(const fs::path& mods, const std::string& name) {
     std::error_code error;
     if (!fs::is_directory(target, error)) fail("\"" + name + "\" is not installed.");
     recycle(target);
+}
+
+std::vector<std::string> remove_many(const fs::path& mods, const std::vector<std::string>& names, std::string& failure) {
+    failure.clear();
+    // Up to the first that is no mod folder here: nothing after it is touched.
+    std::vector<fs::path> targets;
+    for (const auto& name : names) {
+        std::error_code error;
+        if (!mods::valid_mod_name(name)) failure = "\"" + name + "\" is not a mod folder.";
+        else if (!fs::is_directory(mods / from_utf8(name), error)) failure = "\"" + name + "\" is not installed.";
+        if (!failure.empty()) break;
+        targets.push_back(mods / from_utf8(name));
+    }
+    std::vector<std::string> removed;
+    if (targets.empty()) return removed;
+    const bool all = recycle_all(targets);
+    // Whatever the shell said, a folder that is still there did not go.
+    for (std::size_t at = 0; at < targets.size(); ++at) {
+        std::error_code error;
+        if (fs::exists(targets[at], error)) {
+            failure = recycle_failure(targets[at]);
+            return removed;
+        }
+        removed.push_back(names[at]);
+    }
+    if (!all && failure.empty()) failure = "The Recycle Bin did not take every folder. Try again.";
+    return removed;
 }
 
 namespace {

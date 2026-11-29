@@ -9,12 +9,12 @@
 #include "Extension/Boot/ea_app_block.h"
 #include "Extension/Boot/ea_service_block.h"
 #include "Extension/Boot/descriptor_heap_size.h"
+#include "Extension/Rendering/frame_generation_retain.h"
 #include "Extension/Boot/game_fatal_dump.h"
 #include "Extension/Boot/eadp_errors_arena.h"
 #include "Extension/Assets/native_patch_support.h"
 #include "Extension/Assets/mod_layers.h"
 #include "Extension/Assets/loose_files.h"
-#include "Extension/Scripting/custom_script_loader.h"
 #include "Extension/Scripting/lua_native_block.h"
 #include "Extension/Assets/morph_memory_pool.h"
 #include "Extension/Assets/native_render_resource_pool.h"
@@ -24,6 +24,7 @@
 #include "Extension/World/world_pool_usage.h"
 #include "Extension/World/physics_world_size.h"
 #include "Extension/World/spatial_cull_ids.h"
+#include <algorithm>
 #include <format>
 #include <string>
 
@@ -66,8 +67,6 @@ bool initialize_bootstrap(std::uintptr_t base, std::string& failure) {
     if (!stage(Channel::assets, "Lua kept to Lua (no DLLs, programs, file writes or bytecode)", ready, error)) return false;
     error.clear(); ready = start_loose_files(base, error);
     if (!stage(Channel::assets, "Loose Lua/config files", ready, error)) return false;
-    error.clear(); ready = start_custom_script_loader(base, error);
-    if (!stage(Channel::assets, "Custom Lua scripts", ready, error)) return false;
     error.clear(); ready = start_morph_memory_pool(base, error);
     if (!stage(Channel::assets, "Morph memory pools", ready, error)) return false;
     error.clear(); ready = start_native_render_resource_pool(base, error);
@@ -83,15 +82,23 @@ bool initialize_bootstrap(std::uintptr_t base, std::string& failure) {
     if (!stage(Channel::world, "Physics world pools (65000 static bodies)", ready, error)) return false;
     error.clear(); ready = start_native_route_lookahead(base, error);
     if (!stage(Channel::world, "NPC route cycle and endpoint guards", ready, error)) return false;
-    // The level unload guard (unload_guard.h) is not installed: stepping over an entry with no
-    // asset stopped the crash, but that entry had been registered when the level loaded, and
-    // left registered it kept the level from ever finishing its unload (a map change that never
-    // ends, which is worse than the crash). It goes back in once it can release what it skips.
     if (!stage(Channel::graphics, "Display startup settings", start_display_settings(base), {})) return false;
     // (Not needed for the game to run: a mismatch leaves the heaps at the game's size, and only
     // the densest levels outgrow them.)
     error.clear(); ready = start_descriptor_heap_size(base, error);
     (void)stage(Channel::graphics, "Descriptor heaps: 1,000,000, with 524,288 a frame", ready, error);
+    // (Not needed for the game to run: a mismatch leaves frame generation remaking its resources at
+    // each of the game's one-frame offs, the stalls it had before.)
+    error.clear(); ready = start_frame_generation_retain(base, error);
+    (void)stage(Channel::graphics, "Frame generation keeps its resources through one-frame offs", ready, error);
+    {
+        const auto single_frame = std::min(frame_descriptor_cap, (heap_descriptor_total - persistent_descriptors) / frames_in_flight);
+        const auto line = single_heap_layout
+            ? std::format("Descriptor heaps: one heap of {}, with {} a frame", heap_descriptor_total, single_frame)
+            : std::format("Descriptor heaps: {} each, with {} a frame", persistent_descriptors + split_frame_descriptor_cap,
+                  split_frame_descriptor_cap);
+        (void)stage(Channel::graphics, line.c_str(), ready, error);
+    }
     error.clear(); ready = start_user_data_redirect(error);
     if (!stage(Channel::runtime, "Separate game user data", ready, error)) return false;
     error.clear(); ready = start_ea_app_block(error);

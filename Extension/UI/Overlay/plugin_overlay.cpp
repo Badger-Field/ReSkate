@@ -2,17 +2,22 @@
 #include "Extension/Plugins/plugin_camera.h"
 #include "Extension/Plugins/plugin_ui.h"
 #include "Extension/UI/Overlay/game_images.h"
+#include "Extension/UI/Overlay/game_map.h"
 #include "Extension/UI/Overlay/overlay_internal.h"
 #include "Extension/UI/Overlay/input_capture.h"
 #include "Extension/UI/Overlay/xray_overlay.h"
 #include "Extension/UI/Overlay/overlay.h"
 #include "Extension/UI/Overlay/skate_style.h"
+#include "Extension/UI/Overlay/plugin_fonts.h"
 #include <algorithm>
+#include <array>
+#include <map>
 #include <imgui_internal.h>
 #include <map>
 #include <memory>
 #include <chrono>
 #include <mutex>
+#include <span>
 #include <string>
 
 namespace dingosdk::overlay {
@@ -223,7 +228,10 @@ void draw_plugin_screen() {
         ImGui::Separator();
         ImGui::Spacing();
         int item = 0;
+        bool folded = false; // in a section folded away: its widgets are not drawn
         for (const auto& w : screen->widgets) {
+            if (folded && w.kind != plugin_ui::Widget::Kind::section && w.kind != plugin_ui::Widget::Kind::card) continue;
+            if (w.kind == plugin_ui::Widget::Kind::card) folded = false;
             ImGui::PushID(item++);
             plugin_ui::Action action{screen->plugin, screen->title, w.id};
             bool acted = false;
@@ -263,6 +271,93 @@ void draw_plugin_screen() {
                 ImGui::ProgressBar((w.value - w.minimum) / (w.maximum - w.minimum), ImVec2(wide, 0), w.text.c_str());
                 break;
             case Kind::button: acted = ImGui::Button(w.text.c_str(), ImVec2(button, 0)); break;
+            case Kind::text: {
+                // ImGui edits the characters in place: kept by widget while the field has the keyboard.
+                static std::map<std::string, std::array<char, 201>> buffers;
+                auto& buffer = buffers[w.id];
+                ImGui::SetNextItemWidth(wide);
+                const auto id = ImGui::GetID("##text");
+                if (ImGui::GetActiveID() != id) {
+                    const auto length = std::min(w.input.size(), buffer.size() - 1);
+                    std::copy_n(w.input.data(), length, buffer.data());
+                    buffer[length] = '\0';
+                }
+                if (ImGui::InputTextWithHint("##text", w.help.c_str(), buffer.data(), buffer.size())) {
+                    action.text = buffer.data();
+                    acted = true;
+                }
+                ImGui::SameLine();
+                ImGui::TextUnformatted(w.text.c_str());
+                break;
+            }
+            case Kind::colour: {
+                auto colour = w.colour;
+                ImGui::SetNextItemWidth(wide);
+                if (ImGui::ColorEdit3(w.text.c_str(), colour.data())) {
+                    action.colour = colour;
+                    acted = true;
+                }
+                break;
+            }
+            case Kind::stepper: {
+                float value = w.value;
+                ImGui::SetNextItemWidth(wide);
+                if (ImGui::InputFloat(w.text.c_str(), &value, w.step, w.step * 10, w.format.empty() ? "%.2f" : w.format.c_str())) {
+                    const float steps = std::round((std::clamp(value, w.minimum, w.maximum) - w.minimum) / w.step);
+                    action.value = std::clamp(w.minimum + steps * w.step, w.minimum, w.maximum);
+                    acted = true;
+                }
+                break;
+            }
+            case Kind::section: {
+                ImGui::Spacing();
+                ImGui::SetNextItemOpen(w.on, ImGuiCond_Once);
+                const bool open = ImGui::CollapsingHeader(w.text.c_str());
+                if (!w.help.empty() && open) ImGui::TextDisabled("%s", w.help.c_str());
+                if (open != w.on) {
+                    action.on = open;
+                    acted = true;
+                }
+                folded = !open;
+                break;
+            }
+            case Kind::list: {
+                ImGui::TextUnformatted(w.text.c_str());
+                const float height = static_cast<float>(w.rows) * ImGui::GetTextLineHeightWithSpacing() + ImGui::GetStyle().FramePadding.y * 2;
+                if (ImGui::BeginListBox("##list", ImVec2(wide, height))) {
+                    for (int i = 0; i < static_cast<int>(w.choices.size()); ++i) {
+                        ImGui::PushID(i);
+                        if (ImGui::Selectable(w.choices[static_cast<std::size_t>(i)].c_str(), i + 1 == w.chosen) && i + 1 != w.chosen) {
+                            action.chosen = i + 1;
+                            acted = true;
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndListBox();
+                }
+                break;
+            }
+            case Kind::buttons: {
+                const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+                for (int i = 0; i < static_cast<int>(w.choices.size()); ++i) {
+                    const auto& name = w.choices[static_cast<std::size_t>(i)];
+                    const float width = ImGui::CalcTextSize(name.c_str()).x + ImGui::GetStyle().FramePadding.x * 2;
+                    if (i > 0) {
+                        ImGui::SameLine();
+                        if (ImGui::GetCursorScreenPos().x + width > right) ImGui::NewLine();
+                    }
+                    ImGui::PushID(i);
+                    const bool lit = i + 1 == w.chosen;
+                    if (lit) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                    if (ImGui::Button(name.c_str())) {
+                        action.chosen = i + 1;
+                        acted = true;
+                    }
+                    if (lit) ImGui::PopStyleColor();
+                    ImGui::PopID();
+                }
+                break;
+            }
             case Kind::toggle: {
                 bool on = w.on;
                 if (ImGui::Checkbox(w.text.c_str(), &on)) {
@@ -357,6 +452,7 @@ Cover cover(const plugin_ui::Layer& layer, ImVec2 display) {
             break;
         case Kind::image:
         case Kind::game_image:
+        case Kind::game_map:
         case Kind::rough_rect:
             if (p.size() >= 2) add(share(p[0], p[1], display), shape.style.colour);
             break;
@@ -389,6 +485,9 @@ ImU32 dimmed(ImU32 colour, float by) {
 }
 
 void draw_plugins() {
+    // (The glyph pages of plugins' own fonts are kept up whether or not anything is drawn this frame:
+    // those of a plugin that has gone are let go.)
+    detail::own_fonts_begin();
     const auto layers = frame();
     if (!layers || layers->empty()) return;
     const auto display = ImGui::GetIO().DisplaySize;
@@ -399,6 +498,30 @@ void draw_plugins() {
     const std::array<ImFont*, 5> fonts{s.menu.bold ? s.menu.bold : fallback, s.menu.body ? s.menu.body : fallback,
                                        s.menu.heading ? s.menu.heading : fallback, s.menu.title ? s.menu.title : fallback,
                                        s.menu.title_large ? s.menu.title_large : s.menu.title ? s.menu.title : fallback};
+    // A plugin's text is drawn from the face made nearest the size it is shown at. "bold" and
+    // "heading" are one face made at 17 and 22 pixels, and the menu's larger set and the display face
+    // are the same one bigger: text was always drawn from the 17 or the 22, stretched to its size and
+    // to the window's height, and a 46 pixel title on a tall window was a blur. The smallest face no
+    // smaller than the text is the one to shrink from; text bigger than all of them takes the biggest.
+    // (They are one design, so what d:measure answered from the small face still holds.)
+    const std::array<ImFont*, 5> heavy{s.menu.bold, s.menu.heading, s.menu.bold_large, s.menu.heading_large, s.menu.display};
+    const std::array<ImFont*, 2> light{s.menu.body, s.menu.body_large};
+    const auto sharpest = [&](int style_font, float pixels, ImFont* otherwise) {
+        const auto nearest = [&](std::span<ImFont* const> faces) {
+            ImFont* best{};    // the smallest that is big enough
+            ImFont* biggest{}; // or the biggest there is
+            for (auto* face : faces) {
+                if (!face) continue;
+                if (!biggest || face->FontSize > biggest->FontSize) biggest = face;
+                if (face->FontSize >= pixels * 0.95f && (!best || face->FontSize < best->FontSize)) best = face;
+            }
+            if (!best) best = biggest;
+            return best ? best : otherwise;
+        };
+        if (style_font == 0 || style_font == 2) return nearest(heavy);
+        if (style_font == 1) return nearest(light);
+        return otherwise;
+    };
     auto* draw = ImGui::GetBackgroundDrawList();
     const auto camera = plugin_camera::projector(display.x, display.y);
     // The fonts' advances for d:measure, again whenever the atlas is new.
@@ -409,7 +532,15 @@ void draw_plugins() {
             auto* font = fonts[static_cast<std::size_t>(i)];
             plugin_ui::detail::FontMetrics m;
             m.size = font->FontSize;
-            for (int c = 32; c < 128; ++c) m.advance[static_cast<std::size_t>(c - 32)] = font->GetCharAdvance(static_cast<ImWchar>(c));
+            for (int c = 32; c < 128; ++c) {
+                m.advance[static_cast<std::size_t>(c - 32)] = font->GetCharAdvance(static_cast<ImWchar>(c));
+                if (const auto* glyph = font->FindGlyphNoFallback(static_cast<ImWchar>(c)); glyph && glyph->Visible)
+                    m.box[static_cast<std::size_t>(c - 32)] = {glyph->X0, glyph->Y0, glyph->X1, glyph->Y1};
+            }
+            // The characters past ASCII the face has (accents, Cyrillic), for d:measure.
+            for (const auto& glyph : font->Glyphs)
+                if (glyph.Codepoint >= 128) m.wide.emplace_back(glyph.Codepoint, glyph.AdvanceX);
+            std::sort(m.wide.begin(), m.wide.end());
             plugin_ui::set_font(i, m);
         }
     }
@@ -424,7 +555,17 @@ void draw_plugins() {
         glare.shown = allowed;
         const float dim = over.light > allowed && over.light > 0 ? allowed / over.light : 1.0f;
         if (over.hidden >= named_cover) covering.push_back(layer.plugin);
+        // The plugin's own fonts (its manifest's "fonts"), each found once a layer. One that cannot
+        // be read is none here: its texts are "body"'s, as the plugin measured them.
+        std::array<detail::OwnFont*, 8> layer_fonts{};
+        if (layer.fonts)
+            for (std::size_t i = 0; i < layer_fonts.size() && i < layer.fonts->size(); ++i) layer_fonts[i] = detail::own_font((*layer.fonts)[i]);
         int clips = 0;
+        // Where each of the layer's marks is in the list (d:mark), for d:adjust: by its number.
+        struct MarkAt {
+            int vertex{}, index{}, command{};
+        };
+        std::vector<MarkAt> marks;
         plugin_ui::Shape held;
         for (const auto& source : layer.shapes) {
             // (Copied only while it is being dimmed.)
@@ -438,9 +579,18 @@ void draw_plugins() {
             const auto& shape = *drawn;
             const auto& style = shape.style;
             const auto& p = shape.points;
-            auto* font = fonts[static_cast<std::size_t>(std::clamp(style.font, 0, 4))];
+            // A text in a font of the plugin's own is drawn from that font's glyph pages (plugin_fonts.h),
+            // "body" filling in; where the font cannot be had the whole text is "body"'s.
+            const bool own_style = style.font >= plugin_ui::own_fonts;
+            const auto own_index = static_cast<std::size_t>(own_style ? style.font - plugin_ui::own_fonts : 0);
+            auto* own_font = own_style && own_index < layer_fonts.size() ? layer_fonts[own_index] : nullptr;
+            const int menu_font = own_style ? 1 : style.font;
+            auto* font = fonts[static_cast<std::size_t>(std::clamp(menu_font, 0, 4))];
             switch (shape.kind) {
-            case Kind::text: text(draw, font, k, at(p[0]), shape); break;
+            case Kind::text:
+                if (own_font) detail::draw_own_text(draw, *own_font, sharpest(1, style.size * k, font), k, at(p[0]), shape);
+                else text(draw, sharpest(menu_font, style.size * k, font), k, at(p[0]), shape);
+                break;
             case Kind::rect:
                 if (style.fill) draw->AddRectFilled(at(p[0]), at(p[1]), style.colour, style.rounding * k);
                 else draw->AddRect(at(p[0]), at(p[1]), style.colour, style.rounding * k, 0, style.thickness * k);
@@ -451,11 +601,100 @@ void draw_plugins() {
                 std::vector<ImVec2> points;
                 for (const auto& point : p) points.push_back(at(point));
                 if (style.fill) draw->AddConvexPolyFilled(points.data(), static_cast<int>(points.size()), style.colour);
-                else draw->AddPolyline(points.data(), static_cast<int>(points.size()), style.colour, ImDrawFlags_Closed, style.thickness * k);
+                else draw->AddPolyline(points.data(), static_cast<int>(points.size()), style.colour, shape.fit == 1 ? ImDrawFlags_None : ImDrawFlags_Closed,
+                                       style.thickness * k);
+                break;
+            }
+            case Kind::mesh: {
+                // Triangles of the plugin's own, through a picture of its own or in their colours alone.
+                const auto corners = shape.points.size();
+                if (corners < 3 || shape.colours.size() != corners || shape.uvs.size() != corners || shape.indices.size() < 3) break;
+                ImTextureID picture{};
+                if (!shape.text.empty()) {
+                    ImVec2 size;
+                    picture = detail::plugin_image(shape.text, size);
+                    if (!picture) break; // not on the GPU yet
+                    draw->PushTextureID(picture);
+                }
+                const auto white = ImGui::GetFontTexUvWhitePixel();
+                draw->PrimReserve(static_cast<int>(shape.indices.size()), static_cast<int>(corners));
+                const auto first = static_cast<ImDrawIdx>(draw->_VtxCurrentIdx);
+                for (const auto index : shape.indices) draw->PrimWriteIdx(static_cast<ImDrawIdx>(first + (index < corners ? index : 0)));
+                for (std::size_t i = 0; i < corners; ++i)
+                    draw->PrimWriteVtx(at(p[i]), picture ? ImVec2(shape.uvs[i][0], shape.uvs[i][1]) : white, shape.colours[i]);
+                if (picture) draw->PopTextureID();
+                break;
+            }
+            case Kind::mark:
+                if (shape.seed >= 1 && shape.seed <= 4096) {
+                    if (marks.size() < shape.seed) marks.resize(shape.seed);
+                    marks[shape.seed - 1] = {draw->VtxBuffer.Size, draw->IdxBuffer.Size, std::max(0, draw->CmdBuffer.Size - 1)};
+                }
+                break;
+            case Kind::adjust: {
+                // Everything drawn since the mark: turned, moved, faded, and faded out towards an edge.
+                if (shape.seed < 1 || shape.seed > marks.size() || p.size() < 3) break;
+                const auto from = marks[shape.seed - 1];
+                const int count = draw->VtxBuffer.Size - from.vertex;
+                if (count <= 0) break;
+                const float cosine = std::cos(shape.turn), sine = std::sin(shape.turn);
+                const bool turned = shape.turn != 0, moved = p[1][0] != 0 || p[1][1] != 0;
+                const float alpha = std::clamp(shape.alpha, 0.0f, 1.0f);
+                // Which corners are in a triangle no taller than `taller`: only those fade at an edge.
+                const bool edges = (shape.fit & 3) != 0;
+                const float band = std::max(1.0f, shape.edge * k), taller = p[2][2] * k;
+                static std::vector<std::uint8_t> sizes; // render thread only: 1 in a small triangle, 2 in a tall one
+                if (edges) {
+                    sizes.assign(static_cast<std::size_t>(count), 0);
+                    for (int c = from.command; c < draw->CmdBuffer.Size; ++c) {
+                        const ImDrawCmd& command = draw->CmdBuffer[c];
+                        if (command.UserCallback) continue;
+                        const unsigned begin = std::max(command.IdxOffset, static_cast<unsigned>(from.index)), end = command.IdxOffset + command.ElemCount;
+                        for (unsigned i = begin; i + 3 <= end && static_cast<int>(i) + 3 <= draw->IdxBuffer.Size; i += 3) {
+                            int corner[3];
+                            float low = FLT_MAX, high = -FLT_MAX;
+                            bool inside = true;
+                            for (int j = 0; j < 3; ++j) {
+                                corner[j] = static_cast<int>(command.VtxOffset + draw->IdxBuffer[static_cast<int>(i) + j]) - from.vertex;
+                                if (corner[j] < 0 || corner[j] >= count) inside = false;
+                                else {
+                                    const float y = draw->VtxBuffer[from.vertex + corner[j]].pos.y;
+                                    low = std::min(low, y), high = std::max(high, y);
+                                }
+                            }
+                            if (!inside) continue;
+                            const std::uint8_t kind = taller > 0 && high - low > taller ? 2 : 1;
+                            for (const int one : corner) sizes[static_cast<std::size_t>(one)] |= kind;
+                        }
+                    }
+                }
+                for (int i = 0; i < count; ++i) {
+                    auto& vertex = draw->VtxBuffer[from.vertex + i];
+                    float share = alpha;
+                    if (edges && sizes[static_cast<std::size_t>(i)] == 1) {
+                        // (Where it was drawn: a list fades at its box's edges, wherever it is moved to after.)
+                        float t = 1;
+                        if (shape.fit & 1) t = std::min(t, (vertex.pos.y - p[2][0]) / band);
+                        if (shape.fit & 2) t = std::min(t, (p[2][1] - vertex.pos.y) / band);
+                        share *= std::clamp(t, 0.0f, 1.0f);
+                    }
+                    if (turned) {
+                        const float x = vertex.pos.x - p[0][0], y = vertex.pos.y - p[0][1];
+                        vertex.pos = ImVec2(p[0][0] + x * cosine - y * sine, p[0][1] + x * sine + y * cosine);
+                    }
+                    if (moved) vertex.pos.x += p[1][0], vertex.pos.y += p[1][1];
+                    if (share < 1) {
+                        const auto old = static_cast<float>(vertex.col >> IM_COL32_A_SHIFT & 0xff);
+                        vertex.col = (vertex.col & ~IM_COL32_A_MASK) | (static_cast<ImU32>(old * share) << IM_COL32_A_SHIFT);
+                    }
+                }
                 break;
             }
             case Kind::world_text:
-                if (const auto on = camera ? camera->project(p[0]) : std::nullopt) text(draw, font, k, ImVec2((*on)[0], (*on)[1]), shape);
+                if (const auto on = camera ? camera->project(p[0]) : std::nullopt) {
+                    if (own_font) detail::draw_own_text(draw, *own_font, sharpest(1, style.size * k, font), k, ImVec2((*on)[0], (*on)[1]), shape);
+                    else text(draw, font, k, ImVec2((*on)[0], (*on)[1]), shape);
+                }
                 break;
             case Kind::world_line: {
                 const auto a = camera ? camera->project(p[0]) : std::nullopt;
@@ -490,6 +729,9 @@ void draw_plugins() {
                 (void)draw_game_image(draw, shape.text, at(p[0]), at(p[1]), style.colour, static_cast<GameImageFit>(std::clamp(shape.fit, 0, 2)),
                                       shape.edge * k, shape.frame);
                 break;
+            case Kind::game_map:
+                if (p.size() >= 3) (void)draw_game_map(draw, at(p[0]), at(p[1]), p[2][0], p[2][2], shape.radius, shape.turn, style.colour);
+                break;
             case Kind::gradient:
                 if (shape.colours.size() == 4)
                     draw->AddRectFilledMultiColor(at(p[0]), at(p[1]), shape.colours[0], shape.colours[1], shape.colours[2], shape.colours[3]);
@@ -519,6 +761,7 @@ void draw_plugins() {
         }
         for (; clips > 0; --clips) draw->PopClipRect();
     }
+    detail::own_fonts_end(); // (the glyphs this frame's texts lacked are asked for)
     // Who is over the screen, on top of anything a plugin draws (they draw behind the overlay's own
     // windows), so a player knows which mod it is and how to stop it.
     if (!covering.empty()) {

@@ -55,8 +55,12 @@ struct ChatBudget {
 // Throwdown messages per sender per 5 s: offers, joins, starts and ~4 scores a second.
 inline constexpr unsigned throwdown_burst = 60;
 // Plugin messages (Extension/Plugins/plugin_wire.h) ride the same packets on a budget of their own:
-// a plugin may send a few a second for a whole session (a drone's place, a game mode's state).
-inline constexpr unsigned plugin_burst = 200;
+// what a player's plugins may send between them, 240 a second (a vehicle's place every frame at
+// 60 to 120 frames a second, with a game mode's state beside it). It was 200 in 5 s, 40 a second:
+// a plugin telling the others where its vehicle is every frame had two messages in three dropped
+// here, with nothing said to it, and the others saw the vehicle stutter. What a plugin can send is
+// already held to 16 KB a second where it is sent (plugin_vm.h).
+inline constexpr unsigned plugin_burst = 1200;
 // The party the echo test shows its mirrored player in (a real lobby has none until its
 // players form one).
 inline constexpr std::uint32_t lobby_party = 1;
@@ -117,6 +121,8 @@ struct Peer {
     // Bumped per accepted outfit; render compares it with the one its actor wears
     // (0 after a spawn) to spread native recipe applies over frames.
     std::uint64_t cosmetic_revision{}, applied_cosmetics{};
+    std::uint64_t applied_hidden{};   // plugin_feed::hidden_items_revision() it was last put on under
+    std::uint64_t published_outfit{}; // the cosmetic_revision plugins were last told of
     DeveloperHoodieState developer_hoodie;
     DeveloperBoardState developer_board;
     AudioBuffer audio;
@@ -353,7 +359,7 @@ struct Session {
     // Host settings remembered between sessions and game restarts.
     struct HostPreferences {
         bool loaded{}, public_lobby{true}, password_required{}, world_layer_sync{};
-        unsigned capacity = max_players, tps = multiplayer_default_tps;
+        unsigned capacity = multiplayer_lobby_player_limit, tps = multiplayer_default_tps;
         std::string lobby_name;
         MultiplayerDistances distances;
         ObjectPlacement placement = ObjectPlacement::everyone;
@@ -373,6 +379,9 @@ struct Session {
     std::uint32_t sequence{}, roster_sequence{};
     // Whose placed objects are solid for this player (the rest are ghosts): see objects_solid().
     std::map<std::uint64_t, bool> objects_solid;
+    // The players this PC ignores (/ignore, the Voice page), by SteamID64, with the name each
+    // last had: saved in the local profile and kept for every session. Read with ignored().
+    std::map<std::uint64_t, std::string> ignored_players;
     std::uint64_t local_pose_count{}, logged_local_pose_count{};
     std::size_t last_skater_bones{}, last_board_bones{};
     std::optional<Appearance> sent_appearance;
@@ -447,9 +456,9 @@ inline bool dedicated_host(const Session &s) { return s.mode == Mode::join && ga
 inline bool steam_vouched(const Session &s, const Peer &peer) {
     return s.mode != Mode::join || peer.member.id == s.host_id || peer.direct_ready || official_server(s.host_id);
 }
-// Whether a player shows the tag the backend gives them, and whether the items that come with
-// it animate: not until their appearance has arrived, and not when it says they turned that
-// off (Appearance::hide_tag, Appearance::hide_items).
+// Whether a player shows the tag the backend gives them, and whether their items are coloured:
+// not until their appearance has arrived, and not when it says they turned that off
+// (Appearance::hide_tag, Appearance::hide_items).
 inline bool shows_tag(const Peer &peer) {
     const auto &look = peer.appearance.value();
     return look && !look->hide_tag;
@@ -463,6 +472,18 @@ inline const MarkStyles &mark_styles(const Peer &peer) {
     static const MarkStyles standard{};
     const auto &look = peer.appearance.value();
     return look ? look->marks : standard;
+}
+// What their items are coloured by here. A solid colour rests on nobody's word, so it shows
+// whoever they are; what comes with a list waits until Steam vouches that they are who the list
+// has (steam_vouched).
+inline MarkStyles item_styles(const Session &s, const Peer &peer) {
+    return steam_vouched(s, peer) ? mark_styles(peer) : developer_hoodie_detail::unlisted_styles(mark_styles(peer));
+}
+// Which of their lists' tags they chose to show (Appearance::tag): usual_tag until their
+// appearance says.
+inline std::uint8_t tag_choice(const Peer &peer) {
+    const auto &look = peer.appearance.value();
+    return look ? look->tag : usual_tag;
 }
 Peer *find_peer(Session &s, std::uint64_t id);
 unsigned player_count(const Session &s);
@@ -541,10 +562,36 @@ inline void set_next_maps(std::vector<NextMapWanted> maps) {
     next_maps_shared = std::move(maps);
     next_maps_serial_value.fetch_add(1, std::memory_order_relaxed);
 }
+// The plugins the dedicated server this PC is on requires (session.h: required_plugins), for the
+// plugin host. Said whenever the session's own list is set.
+inline std::mutex required_plugins_mutex;
+inline std::vector<std::string> required_plugins_shared;
+inline std::atomic<unsigned> required_plugins_serial_value{};
+inline void set_required_plugins(const std::vector<std::string> &plugins) {
+    std::lock_guard lock(required_plugins_mutex);
+    if (plugins == required_plugins_shared) return;
+    required_plugins_shared = plugins;
+    required_plugins_serial_value.fetch_add(1, std::memory_order_relaxed);
+}
 // "/p <message>" in a lobby: one line for the local player's party only, relayed by the host.
 std::string send_party_chat(Session &s, std::string_view typed);
-// The "/" commands this session offers (the chat overlay lists them as the player types "/").
+// Ignoring a player: their skater, board, nametag, map marker and sound are hidden here, their
+// voice is muted, their chat lines, typing dots and party invites are dropped, and their plugin
+// messages never reach this PC's plugins (a lobby host's server copies still hear them). Only this
+// PC changes; they are not told.
+bool ignored(const Session &s, std::uint64_t id);
+// Ignores (on) or stops ignoring a player and saves the list. `name`: theirs, kept for /ignored.
+void set_ignored(Session &s, std::uint64_t id, std::string name, bool on);
+// The saved list, read once the local profile can be read (with the other display preferences).
+void load_ignored(Session &s);
+// "/ignore <player>", "/unignore <player>", "/ignored": what to tell the player.
+std::string ignore_command(Session &s, std::string_view verb, std::string_view who);
+// The "/" commands this session offers (the chat overlay lists them as the player types "/"):
+// its own, then the plugins' (set_plugin_chat_commands).
 std::vector<MultiplayerChatCommand> chat_commands(const Session &s);
+// A "/" line for a plugin's command: kept for take_plugin_chat_commands when `verb` is one of the
+// plugins' and not one of the session's own. False when it is not a plugin's.
+bool queue_plugin_chat_command(const Session &s, std::string_view verb, std::string_view arguments);
 // One encoded throwdown message from this player to everyone else (through the host).
 void send_throwdown(Session &s, std::vector<std::uint8_t> message);
 // Tell the session this player is typing (`on`) or has stopped. Relayed like chat.

@@ -2,11 +2,14 @@
 #include "plugin_approval.h"
 #include "plugin_discovery.h"
 #include "plugin_listing.h"
+#include "plugin_server_scope.h"
+#include "Engine/Vfs/mod_list.h"
 #include "Engine/Vfs/https_download.h"
 #include "plugin_host.h"
 #include "plugin_camera.h"
 #include "plugin_http.h"
 #include "plugin_game_runtime.h"
+#include "Extension/Objects/placement_physics.h"
 #include "plugin_wire.h"
 #include "Engine/Vfs/thunderstore_package.h"
 #include "Engine/Vfs/initfs.h"
@@ -18,8 +21,10 @@
 #include "Extension/Console/commands.h"
 #include "Extension/Profile/local_profile_runtime.h"
 #include "Extension/Skater/launches.h"
+#include "Extension/Skater/no_bail.h"
 #include "Extension/Skater/score_hud.h"
 #include "Extension/Skater/trick_watch.h"
+#include "Extension/UI/score_line_hud.h"
 #include "Extension/Trainer/trainer.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
 #include <Windows.h>
@@ -41,6 +46,18 @@ std::uintptr_t base{};
 // What the player let run (plugin_approval.h), and that it changed: the host reads it again.
 Approvals* approvals{};
 std::atomic<bool> reapply{};
+// The player's limits (plugin_runtime.h LimitChoices): set from the menu on any thread, given to the
+// player's host on the client thread.
+std::mutex limits_mutex;
+LimitChoices limit_choices_now;
+std::atomic<bool> limits_changed{};
+Limits limits_of(const LimitChoices& c) {
+    Limits limits;
+    limits.tick_ms = c.stop_slow ? std::clamp(c.tick_ms, 6.0, 50.0) : std::numeric_limits<double>::infinity();
+    limits.errors = c.stop_errors ? limits.errors : std::numeric_limits<int>::max();
+    limits.memory = static_cast<std::size_t>(std::clamp(c.memory_mb, 128, 1024)) << 20;
+    return limits;
+}
 // id and plugin fingerprint of the files the discovery thread has hashed again since they were answered for.
 std::mutex verified_mutex;
 std::set<std::string> verified; // under verified_mutex
@@ -109,7 +126,7 @@ public:
         return state;
     }
     // As the console's tp: refused in a session whose host has turned teleporting (and noclip) off.
-    Teleport teleport(std::string_view plugin, const Vec3& position, float heading) override {
+    Teleport teleport(std::string_view plugin, const Vec3& position, float heading, std::optional<bool> on_board = std::nullopt) override {
         // A throwdown mode's own moves (line-ups, recoveries, returns to the start) are the game's:
         // allowed while that plugin's own match runs and asks for them (the kit's `match.teleports`),
         // never for another plugin's calls.
@@ -118,7 +135,7 @@ public:
             const bool mine = flag.owned && flag.mode.size() > plugin.size() && flag.mode.starts_with(plugin) && flag.mode[plugin.size()] == '/';
             if (!throwdowns::kit::allows_teleports(plugin, mine)) return Teleport::forbidden;
         }
-        return teleport_local_skater_heading(position, heading) ? Teleport::sent : Teleport::unavailable;
+        return teleport_local_skater_heading(position, heading, on_board) ? Teleport::sent : Teleport::unavailable;
     }
     std::optional<Vec3> raycast(const Vec3& from, const Vec3& to) override { return local_surface_hit(from, to); }
     std::optional<ScoreState> score() override { return score_now; }
@@ -193,6 +210,8 @@ public:
     }
     std::vector<plugin_ui::Action> take_actions() override { return server_ ? std::vector<plugin_ui::Action>{} : plugin_ui::take_actions(); }
     bool http_request(HttpRequest request) override { return http::start(std::move(request)); }
+    std::optional<HttpProgress> http_progress(std::string_view plugin, std::uint64_t id) override { return http::progress(plugin, id); }
+    void http_cancel(std::string_view plugin, std::uint64_t id) override { http::cancel(plugin, id); }
     Game& game() override { return real_game(base, storage_); }
     std::vector<HttpResponse> take_http_responses() override { return http::take(); }
 
@@ -207,6 +226,36 @@ private:
 };
 
 std::filesystem::path data_root;
+// The plugins a dedicated server brought here (plugin_server_scope.h), as the discovery thread last
+// read them, and what the server this PC is on requires: such a plugin runs only while it is required.
+std::mutex scope_mutex;
+server_scope::Folders server_only; // under scope_mutex
+std::vector<std::string> required; // client thread: multiplayer::required_plugins, read when its serial changes
+unsigned required_serial{};
+std::filesystem::path mods_root() { return data_root / mods::mods_folder; }
+// Of the plugins discovery found, those that run now: all but a server's own that no server here asks
+// for. The host unloads what is left out, and loads it again when a server requires it. Client thread.
+std::vector<Candidate> to_run(const std::vector<Candidate>& all) {
+    server_scope::Folders scoped;
+    {
+        std::lock_guard lock(scope_mutex);
+        scoped = server_only;
+    }
+    if (scoped.empty()) return all;
+    std::vector<ModInfo> mods;
+    {
+        std::lock_guard lock(mods_mutex);
+        mods = found_mods;
+    }
+    std::vector<Candidate> running;
+    for (const auto& candidate : all) {
+        const auto mod = std::find_if(mods.begin(), mods.end(), [&](const ModInfo& m) { return m.folder == candidate.id; });
+        if (server_scope::runs(scoped, required, candidate.id, mod != mods.end() ? std::string_view(mod->title) : std::string_view{},
+                               mod != mods.end() ? std::string_view(mod->author) : std::string_view{}))
+            running.push_back(candidate);
+    }
+    return running;
+}
 // Left to the process's end on purpose: unloading plugins from a static destructor would run
 // their scripts while the game shuts down.
 GameEnvironment* environment{};
@@ -245,9 +294,8 @@ std::chrono::steady_clock::time_point started_time{};
 std::string watched_level;
 std::string last_trick_name; // the score HUD's last sequence header
 
-// The score HUD into the trick watch, and what it saw to the plugins. Client thread.
-void read_tricks() {
-    const auto hud = tricks::read_score_hud(base);
+// The score HUD (this tick's reading) into the trick watch, and what it saw to the plugins. Client thread.
+void read_tricks(const std::optional<tricks::ScoreHud>& hud) {
     if (!hud) {
         environment->score_now.reset();
         return;
@@ -258,11 +306,21 @@ void read_tricks() {
     signals.line_score = hud->line_score;
     signals.multiplier = hud->multiplier;
     signals.slam = hud->slam;
-    // A wipeout is physics states 300-399.
-    signals.wipeout = skater.skater && skater.physics_state >= 300 && skater.physics_state < 400;
+    // A fall: a wipeout (physics states 300-399, often for a single tick, so its count too), a ragdoll,
+    // or a runout (a failed landing on foot, which never leaves 504). Stepping off is none of them.
+    const auto watch = watched_physics_state();
+    static std::uint64_t falls = watch.wipeouts + watch.runouts;
+    // The counts go on while no plugin wants tricks (this is not called then): after a gap, what
+    // they counted meanwhile is not a fall now.
+    static auto read_at = std::chrono::steady_clock::time_point{};
+    if (const auto at = std::chrono::steady_clock::now(); at - std::exchange(read_at, at) > std::chrono::milliseconds(500))
+        falls = watch.wipeouts + watch.runouts;
+    const bool fell = watch.wipeouts + watch.runouts != falls;
+    falls = watch.wipeouts + watch.runouts;
+    signals.wipeout = (skater.skater && skater.physics_state >= 300 && skater.physics_state < 400) || fell || (watch.valid && watch.ragdoll);
     const auto event = trick_watch.update(signals);
     environment->score_now = ScoreState{hud->line_score, hud->multiplier, trick_watch.in_trick(), hud->header, hud->descriptor,
-                                        tricks::names_manual(*hud)};
+                                        tricks::names_manual(*hud), hud->line_timer};
     if (!hud->header.empty()) last_trick_name = hud->header;
     const auto now = std::chrono::steady_clock::now();
     TrickNews news;
@@ -298,38 +356,42 @@ struct Row {
 };
 std::mutex rows_mutex;
 std::vector<Row> rows; // under rows_mutex: the plugins discovery found that may load
-std::atomic<bool> prompt_open{};
 
-// Asks about the first plugin that has no answer, when nothing else is being asked: one prompt at
-// a time. Called by the discovery thread, which is not the game's.
+// Asks about every plugin that has no answer, when nothing else is being asked: one card, each
+// plugin in turn with everything it may do, the answer to one bringing up the next (a card each,
+// one after another, was a wait between every two). An answer is kept as it is given, so a card
+// that is replaced or never finished leaves only the rest to ask about, the next time this is
+// called. Called by the discovery thread, which is not the game's.
 void ask_next() {
-    static std::chrono::steady_clock::time_point asked_at; // (this thread's)
-    // Ours was replaced, or never shown: the answer will not come. Five seconds from when it was last
-    // seen up, so an answer given late is not asked again before it is saved.
-    if (overlay::question_asking()) asked_at = std::chrono::steady_clock::now();
-    if (prompt_open && !overlay::question_asking() && std::chrono::steady_clock::now() - asked_at > std::chrono::seconds(5)) prompt_open = false;
-    if (prompt_open || overlay::question_asking() || overlay::message_asking()) return;
-    Row row;
+    if (overlay::question_asking() || overlay::message_asking()) return;
+    std::vector<Row> waiting;
     {
         std::lock_guard lock(rows_mutex);
-        const auto next = std::find_if(rows.begin(), rows.end(), [](const Row& r) { return approvals->state(r.id, r.fingerprint) == Approval::asking; });
-        if (next == rows.end()) return;
-        row = *next;
+        for (const auto& row : rows)
+            if (approvals->state(row.id, row.fingerprint) == Approval::asking) waiting.push_back(row);
     }
-    std::string text = approval_prompt(row.can);
-    prompt_open = true;
-    asked_at = std::chrono::steady_clock::now();
-    // A long title is cut to fit the card, not in the middle of a character.
-    auto cut = std::min<std::size_t>(row.title.size(), 37);
-    while (cut > 0 && cut < row.title.size() && (static_cast<unsigned char>(row.title[cut]) & 0xC0) == 0x80) --cut;
-    const auto title = row.title.size() > 40 ? row.title.substr(0, cut) + "..." : row.title;
-    // The first answer is Keep off, and Esc or B means it too: only a click or press on Turn on turns it on.
-    overlay::ask_question("PLUGINS", title, std::move(text), "Keep off", "Turn on", [row](bool first) {
-        approvals->set(row.id, row.fingerprint, !first);
-        if (first) forget_verified(row.id, row.fingerprint);
+    if (waiting.empty()) return;
+    std::vector<overlay::PluginQuestion> asked;
+    for (const auto& row : waiting) {
+        overlay::PluginQuestion plugin;
+        // A long title is cut to fit the card, not in the middle of a character.
+        auto cut = std::min<std::size_t>(row.title.size(), 37);
+        while (cut > 0 && cut < row.title.size() && (static_cast<unsigned char>(row.title[cut]) & 0xC0) == 0x80) --cut;
+        plugin.title = row.title.size() > 40 ? row.title.substr(0, cut) + "..." : row.title;
+        plugin.author = row.author;
+        // Everything it may do, under its categories: all of each one's phrases, not a summary.
+        for (const auto& group : row.can)
+            if (!group.phrases.empty()) plugin.can.push_back({group.category, static_cast<int>(group.risk), group.phrases});
+        asked.push_back(std::move(plugin));
+    }
+    // Keep off is the first answer, and what Esc or B means: only a click or press on Turn on turns one on.
+    overlay::ask_plugins(std::move(asked), [waiting = std::move(waiting)](std::size_t place, bool on) {
+        if (place >= waiting.size()) return;
+        const auto& row = waiting[place];
+        approvals->set(row.id, row.fingerprint, on);
+        if (!on) forget_verified(row.id, row.fingerprint);
         reapply = true;
-        prompt_open = false;
-    }, true);
+    });
 }
 
 // Thunderstore's answers about the plugins' packages (plugin_listing.h), and the ones the player
@@ -434,6 +496,21 @@ void watch() {
                 std::lock_guard lock(mods_mutex);
                 found_mods = mods;
             }
+            // Which of them are a server's own. A mod that was taken out is forgotten, so the same
+            // plugin installed by the player later is theirs.
+            if (!mods.empty()) {
+                std::vector<std::string> folders;
+                for (const auto& mod : mods) folders.push_back(mod.folder);
+                server_scope::keep_only(mods_root(), folders);
+            }
+            {
+                auto scoped = server_scope::read(mods_root());
+                std::lock_guard lock(scope_mutex);
+                if (scoped != server_only) {
+                    server_only = std::move(scoped);
+                    reapply = true;
+                }
+            }
             std::lock_guard lock(found_mutex);
             if (plugins != found || !found_generation) {
                 std::vector<Row> built;
@@ -494,7 +571,12 @@ bool start(std::uintptr_t image_base) noexcept {
         try { approvals->set_developer(initfs::plugin_developer_mode(data_root)); } catch (const std::exception&) {}
         server_environment = new GameEnvironment(storage / L"server", true);
         environment = new GameEnvironment(std::move(storage), false);
-        host = new Host(*environment, Side::client);
+        try {
+            const auto kept = initfs::plugin_limits(data_root);
+            std::lock_guard lock(limits_mutex);
+            limit_choices_now = {kept.stop_slow, kept.tick_ms, kept.stop_errors, kept.memory_mb};
+        } catch (const std::exception&) {}
+        host = new Host(*environment, Side::client, limits_of(limit_choices()));
         server_host = new Host(*server_environment, Side::server, {}, "@server");
         std::thread(watch).detach();
         std::thread(look_up_listings).detach();
@@ -542,13 +624,25 @@ void on_client_tick() noexcept {
                     }
                 }
             }
-            if (changed) host->apply(latest);
+            // What the server this PC is on requires: a server's own plugins come on with it and go
+            // off when it is left.
+            if (const auto serial = multiplayer::required_plugins_serial(); serial != required_serial) {
+                required_serial = serial;
+                required = multiplayer::required_plugins();
+                reapply = true;
+            }
+            if (changed) {
+                latest = to_run(latest);
+                host->apply(latest);
+            }
+            if (limits_changed.exchange(false)) host->set_limits(limits_of(limit_choices()));
             if (reapply.exchange(false)) {
                 std::vector<Candidate> now;
                 {
                     std::lock_guard lock(found_mutex);
                     now = found;
                 }
+                now = to_run(now);
                 host->apply(now);
                 if (serving) server_host->apply(now);
             }
@@ -564,8 +658,12 @@ void on_client_tick() noexcept {
             if (hosting != serving) {
                 serving = hosting;
                 if (serving) {
-                    std::lock_guard lock(found_mutex);
-                    server_host->apply(found);
+                    std::vector<Candidate> now;
+                    {
+                        std::lock_guard lock(found_mutex);
+                        now = found;
+                    }
+                    server_host->apply(to_run(now));
                     logging::write(logging::Level::info, logging::Channel::plugins, "Plugins: hosting a lobby, so server copies run here.");
                 } else {
                     server_host->apply({});
@@ -590,8 +688,16 @@ void on_client_tick() noexcept {
         const double dt = last_tick == std::chrono::steady_clock::time_point{} ? 0
             : std::chrono::duration<double, std::milli>(now - last_tick).count();
         last_tick = now;
-        if (host->wants_tricks()) read_tricks();
-        else environment->score_now.reset();
+        // One reading of the score HUD a tick, for the trick watch and for a plugin's score line,
+        // which yields to skate.'s own line (score_line_hud.h).
+        const bool tricks_wanted = host->wants_tricks();
+        if (tricks_wanted || score_line::wanted()) {
+            const auto hud = tricks::read_score_hud(base);
+            score_line::observe(hud);
+            if (tricks_wanted) read_tricks(hud);
+            else environment->score_now.reset();
+        } else environment->score_now.reset();
+        placement_physics::client_tick();
         host->tick(dt);
         if (serving) server_host->tick(dt);
     } catch (const std::exception& error) {
@@ -604,6 +710,7 @@ void set_level(std::string_view level) noexcept {
     try {
         // A new level starts a new line: a trick going on before it scores nothing.
         if (level != watched_level) {
+            placement_physics::reset();
             watched_level = std::string(level);
             trick_watch = tricks::TrickWatch{};
         }
@@ -625,7 +732,7 @@ bool run_console(const std::string& text) noexcept {
 
 // Another player's plugin message. On a lobby's host the server copies hear what is for them and
 // what is for everyone; the authority's words come only from the authority (session.cpp checks).
-void receive_message(std::uint64_t sender, const std::vector<std::uint8_t>& bytes) noexcept {
+void receive_message(std::uint64_t sender, const std::vector<std::uint8_t>& bytes, bool to_client) noexcept {
     try {
         std::lock_guard lock(messages_mutex);
         const auto to = wire::to_of(bytes);
@@ -635,8 +742,8 @@ void receive_message(std::uint64_t sender, const std::vector<std::uint8_t>& byte
         if (serving) {
             if (wire::from_authority(bytes)) return;
             if (to == wire::authority || to == 0) put(server_mail);
-            if (to != wire::authority) put(client_mail);
-        } else if (to != wire::authority) put(client_mail);
+            if (to != wire::authority && to_client) put(client_mail);
+        } else if (to != wire::authority && to_client) put(client_mail);
     } catch (...) {}
 }
 
@@ -669,9 +776,9 @@ std::string describe() {
             status.id += "@server";
             plugins.push_back(std::move(status));
         }
-    if (plugins.empty()) return "No plugins. A plugin is a mod in Mods with a reskate-plugin.json.";
-    std::string text = developer_mode() ? "Plugin developer mode is on: plugins you approved keep their approval when their files change." : "";
     const auto answers = installed();
+    if (plugins.empty() && answers.empty()) return "No plugins. A plugin is a mod in Mods with a reskate-plugin.json.";
+    std::string text = developer_mode() ? "Plugin developer mode is on: plugins you approved keep their approval when their files change." : "";
     for (const auto& plugin : plugins) {
         if (!text.empty()) text += '\n';
         // A plugin nobody has answered for is held too, but it is waiting, not switched off.
@@ -684,6 +791,12 @@ std::string describe() {
                 plugin.commands.size(), plugin.commands.size() == 1 ? "" : "s");
         else if (!plugin.reason.empty()) text += " (" + plugin.reason + ")";
     }
+    // A server's own that no server here asks for is not loaded at all: said, so it is not taken for missing.
+    for (const auto& row : answers)
+        if (row.server_only && !row.required) {
+            if (!text.empty()) text += '\n';
+            text += row.id + ": only on servers that require it";
+        }
     return text;
 }
 
@@ -792,6 +905,25 @@ std::string switch_on(std::string_view id) {
 }
 bool developer_mode() { return approvals && approvals->developer(); }
 
+LimitChoices limit_choices() {
+    std::lock_guard lock(limits_mutex);
+    return limit_choices_now;
+}
+bool set_limit_choices(const LimitChoices& wanted) noexcept {
+    LimitChoices choices = wanted;
+    choices.tick_ms = std::clamp(choices.tick_ms, 6.0, 50.0);
+    choices.memory_mb = std::clamp(choices.memory_mb, 128, 1024);
+    try {
+        initfs::set_plugin_limits(data_root, {choices.stop_slow, choices.tick_ms, choices.stop_errors, choices.memory_mb});
+    } catch (const std::exception&) { return false; }
+    {
+        std::lock_guard lock(limits_mutex);
+        limit_choices_now = choices;
+    }
+    limits_changed = true;
+    return true;
+}
+
 bool set_developer_mode(bool on) noexcept {
     if (!approvals) return false;
     try { initfs::set_plugin_developer_mode(data_root, on); } catch (const std::exception&) { return false; }
@@ -802,8 +934,27 @@ bool set_developer_mode(bool on) noexcept {
 std::vector<Installed> installed() {
     std::vector<Installed> result;
     if (!approvals) return result;
+    server_scope::Folders scoped;
+    {
+        std::lock_guard lock(scope_mutex);
+        scoped = server_only;
+    }
+    const auto wanted = scoped.empty() ? std::vector<std::string>{} : multiplayer::required_plugins();
+    std::vector<ModInfo> mods;
+    {
+        std::lock_guard lock(mods_mutex);
+        mods = found_mods;
+    }
     std::lock_guard lock(rows_mutex);
-    for (const auto& row : rows) result.push_back({row.id, row.title, row.author, row.can, approvals->state(row.id, row.fingerprint)});
+    for (const auto& row : rows) {
+        Installed plugin{row.id, row.title, row.author, row.can, approvals->state(row.id, row.fingerprint)};
+        const auto mod = std::find_if(mods.begin(), mods.end(), [&](const ModInfo& m) { return m.folder == row.id; });
+        const auto title = mod != mods.end() ? std::string_view(mod->title) : std::string_view{};
+        const auto author = mod != mods.end() ? std::string_view(mod->author) : std::string_view{};
+        plugin.server_only = !server_scope::runs(scoped, {}, row.id, title, author);
+        plugin.required = plugin.server_only && server_scope::runs(scoped, wanted, row.id, title, author);
+        result.push_back(std::move(plugin));
+    }
     // Waiting for an answer first, then the rest by title, on or off, so a row stays put when it is switched.
     std::sort(result.begin(), result.end(), [](const Installed& a, const Installed& b) {
         const bool a_asking = a.approval == Approval::asking, b_asking = b.approval == Approval::asking;
@@ -823,5 +974,18 @@ void set_enabled(std::string_view id, bool on) {
             if (!on) forget_verified(row.id, row.fingerprint);
             reapply = true;
         }
+}
+
+void set_server_only(std::string_view id, bool on) {
+    if (!host) return;
+    if (!server_scope::set(mods_root(), id, on)) {
+        logging::log(logging::Level::warning, logging::Channel::plugins, "Plugins: {} could not be saved as {}.", id,
+                     on ? "a server's plugin" : "your own plugin");
+        return;
+    }
+    auto scoped = server_scope::read(mods_root());
+    std::lock_guard lock(scope_mutex);
+    server_only = std::move(scoped);
+    reapply = true;
 }
 }

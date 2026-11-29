@@ -92,12 +92,30 @@ void set_map_package_lookup(MapPackageLookup lookup) noexcept;
 using PluginCheck = std::vector<std::string> (*)(const std::vector<std::string> &required);
 using LevelCheck = bool (*)(std::string_view asset);
 void set_plugin_check(PluginCheck plugins, LevelCheck levels) noexcept;
+// The plugins the dedicated server this PC is on, or is joining, requires, from when it says so
+// (its map offer) until the session ends; none anywhere else. The plugin host runs a plugin a
+// server brought here only while it is among them (Extension/Plugins/plugin_server_scope.h).
+// Thread-safe; the serial changes whenever the list does.
+std::vector<std::string> required_plugins();
+unsigned required_plugins_serial() noexcept;
 // The session's chat lines for the overlay. Thread-safe and cheap: callable every frame.
 MultiplayerChat chat();
 // A chat line only this player sees, from a plugin: shown under the plugin's name with a
 // "Plugin" tag, so it can't pass for a player or the server. Client thread; "" when shown,
 // otherwise why not (no session).
 std::string plugin_chat(std::string_view plugin, std::string_view text, std::uint32_t text_color = 0);
+// "/" commands plugins add (reskate.chat.command). The plugin host gives the whole list whenever
+// it changes; /help and the chat's "/" list show them. A "/" line whose first word is one of them,
+// and not one of the session's own commands, stays on this PC for take_plugin_chat_commands
+// instead of going to the server. Both thread-safe.
+struct PluginChatCommand {
+    std::string plugin, name, args, help; // name: one word, without the "/"
+};
+struct PluginChatCall {
+    std::string name, arguments; // arguments: the rest of the line, trimmed
+};
+void set_plugin_chat_commands(std::vector<PluginChatCommand> commands);
+std::vector<PluginChatCall> take_plugin_chat_commands();
 // A lobby host's plugins (their server copies): drops a player from the session (they cannot
 // rejoin it), or moves their skater. "" when done, otherwise why not. Client thread.
 std::string host_kick(std::uint64_t player, std::string_view why);

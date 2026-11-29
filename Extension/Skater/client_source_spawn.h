@@ -39,6 +39,19 @@ void set_plugin_cruise(float speed, bool may_slow) noexcept;
 // to theirs) by the next physics step with the local skater on its board, on the ground or in the air,
 // within 500 ms; dropped after. A new one replaces one still waiting.
 void set_plugin_velocity(const std::array<float, 3>& velocity, bool add) noexcept;
+// A plugin flying the skater it holds (reskate.skater.fly): while noclip is on, each physics step gives
+// the skater this velocity (m/s, in the world) in place of the flight keys', for the next 300 ms, so
+// it is set every tick. `on` false lets go of it at once (the skater hovers, as held).
+void set_plugin_flight(const std::array<float, 3>& velocity, bool on) noexcept;
+// Noclip as a plugin's hold of the skater (reskate.skater.freeze), while `held`: it needs no camera
+// of its own (nothing flies it by the view), so it starts and goes on beside the free camera a
+// plugin's own view is, and neither ends the other. Seen in the game's log on 2026-11-16: with a
+// plugin's view up, every hold was refused ("Noclip needs the normal player camera"), taking the
+// view ended a hold already on, and starting a hold gave the view back; a plugin doing both each
+// tick had them switching each other off.
+void set_noclip_hold(bool held) noexcept;
+// Noclip is on now (read without the lock: for asking again, not for deciding anything exact).
+bool noclip_active() noexcept;
 // Trainer: gravity in the air on the board as a multiple of the game's own (1 leaves the skater alone). Publish every
 // client tick: it expires after 500 ms. `air_gravity_steps` counts the physics steps it acted on.
 // landing: the gravity the game plans landings with, as a multiple of its own (0: the same as factor). timing: 0 the game's
@@ -51,18 +64,9 @@ std::uint32_t air_gravity_steps() noexcept;
 void note_flight_record(std::uintptr_t trajectory) noexcept;
 // The trainer's pump power: speed added for as long as the skater pumps a transition, sized so
 // that `factor` 2 is about one more of the game's own pumps (1 leaves the game alone, under 1
-// takes speed away). `pumping` is the game's own word on whether the skater is pumping this tick; with
-// `measure` the gain is measured even at factor 1. Publish every client tick: it expires after
-// 500 ms.
-void set_pump_power(std::uintptr_t client, std::uintptr_t entity, float factor, bool pumping, bool measure) noexcept;
-// The pump now running, or the last one: the energy the game's pump gained (J per kg; negative: the
-// skater lost speed while pumping) and what the trainer added to that.
-struct PumpPowerReport {
-    std::uint32_t pumps{}; // one more per pump
-    float gained{}, given{}, speed{};
-    std::uint32_t steps{}; // physics steps it has lasted
-};
-PumpPowerReport pump_power_report() noexcept;
+// takes speed away). `pumping` is the game's own word on whether the skater is pumping this tick.
+// Publish every client tick: it expires after 500 ms.
+void set_pump_power(std::uintptr_t client, std::uintptr_t entity, float factor, bool pumping) noexcept;
 // The trainer's revert boost: speed given back on a landing the game auto reverts (client_noclip.cpp).
 // `strength` multiplies the boost (1: about +1.5 to +2.6 m/s a landing), 0 switches it off. Call
 // every tick: it lapses half a second after the last call.

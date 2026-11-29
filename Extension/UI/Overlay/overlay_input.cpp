@@ -97,6 +97,13 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     } native_input;
     auto& s = state();
     if (message == WM_MOUSEWHEEL) s.look_wheel_message.fetch_add(GET_WHEEL_DELTA_WPARAM(wp));
+    // A plugin holds the pointer for a view of its own (reskate.input.mouse{hold}): no pointer is shown
+    // over the picture. (Skate shows one whenever it takes the player to be on mouse and keyboard.)
+    if (message == WM_SETCURSOR && LOWORD(lp) == HTCLIENT && GetTickCount64() < s.pointer_held_until.load(std::memory_order_relaxed)) {
+        OverlayInputAccess access;
+        SetCursor(nullptr);
+        return TRUE;
+    }
     WNDPROC previous{};
     {
         std::lock_guard lock(s.window_hook_mutex);
@@ -168,14 +175,42 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         const bool release = message == WM_KEYUP || message == WM_SYSKEYUP;
         if((key || release) && challenge_menu_key(static_cast<int>(wp)))return 0;
         if (key && wp < 256 && key_hidden(static_cast<unsigned>(wp))) return 0;
+        // (And a hidden key's release, when the game never had its press: see hidden_press.)
+        if (release && wp < 256 && wp < s.game_keys.size() && key_hidden(static_cast<unsigned>(wp)) && !s.game_keys[wp]) return 0;
+        // A hidden mouse button's press (and the double click that is one), as a hidden key's.
+        {
+            unsigned button = 0;
+            if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) button = VK_LBUTTON;
+            else if (message == WM_RBUTTONDOWN || message == WM_RBUTTONDBLCLK) button = VK_RBUTTON;
+            else if (message == WM_MBUTTONDOWN || message == WM_MBUTTONDBLCLK) button = VK_MBUTTON;
+            else if (message == WM_XBUTTONDOWN || message == WM_XBUTTONDBLCLK) button = GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2;
+            if (button && key_hidden(button)) return 0;
+        }
         if (console_character(message) && s.console_character_pending.exchange(false)) return 0;
         if (console_character(message) && s.chat_character_pending.exchange(false)) return 0;
         if (console_character(message) && s.item_search_character_pending.exchange(false)) return 0;
         // The skater item grids (item_browser_overlay.cpp): while one has the focus and nothing of ours
         // is open, F favorites the highlighted item, X steps the filter and "-" (or Ctrl+F) opens the
-        // search box, which then takes the keys until Enter or Esc. (The game uses Q, E, T and G here:
-        // G opens its feedback card.)
-        if (s.item_search_visible.load() || s.item_search_escape_pending.load()) {
+        // search box, which then takes the keys until Enter or Esc. In the pickers
+        // V goes to their filters at the top, which take the keys until Esc or V; their Esc goes
+        // to them (it clears a list's search, closes the list, then leaves) and not to the game,
+        // its release too. (The game uses Q, E, T and G here: G opens its feedback card.)
+        if (!interactive_visible(s) && (message == WM_MOUSEMOVE || message == WM_LBUTTONDOWN || message == WM_LBUTTONUP))
+            item_browser_mouse(message, static_cast<float>(static_cast<short>(LOWORD(lp))), static_cast<float>(static_cast<short>(HIWORD(lp))));
+        if (s.item_filters_visible.load() || s.item_filters_escape_pending.load()) {
+            if (wp == VK_ESCAPE && (key || release) && !s.console_visible.load() && !s.visible.load()) {
+                if (key && (static_cast<ULONG_PTR>(lp) & (1ull << 30)) == 0) {
+                    s.item_filters_escape_pending.store(true);
+                    s.item_filters_back.fetch_add(1);
+                } else if (release) s.item_filters_escape_pending.store(false);
+                return 0;
+            }
+            // V held down after it opened them: its first key-down never reached ImGui, so a repeat
+            // would look like a fresh press there and close them again. Only a new press leaves.
+            if (key && wp == 'V' && (static_cast<ULONG_PTR>(lp) & (1ull << 30)) != 0 && s.item_filters_visible.load() &&
+                !s.console_visible.load() && !s.visible.load())
+                return 0;
+        } else if (s.item_search_visible.load() || s.item_search_escape_pending.load()) {
             if (wp == VK_ESCAPE && (key || release) && !s.console_visible.load() && !s.visible.load()) {
                 if (key && (static_cast<ULONG_PTR>(lp) & (1ull << 30)) == 0) {
                     s.item_search_escape_pending.store(true);
@@ -199,6 +234,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
                 s.item_search_focus_requested.store(true);
                 sync_menu_cursor();
                 window_cursor_input(window, message, wp);
+                std::lock_guard lock(s.input_mutex);
+                s.input.clear();
+                return 0;
+            }
+            if (!control && wp == 'V' && item_browser_filters_shown()) {
+                s.item_filters_visible.store(true);
                 std::lock_guard lock(s.input_mutex);
                 s.input.clear();
                 return 0;
@@ -476,8 +517,23 @@ void begin_input_access() noexcept { ++detail::overlay_input_access; }
 void end_input_access() noexcept { --detail::overlay_input_access; }
 std::uint64_t controls_touched_at() noexcept { return detail::controls_at.load(std::memory_order_relaxed); }
 void note_joystick(std::uint32_t buttons, const std::array<float, 6>& axes) noexcept { detail::note_pad(5, buttons, axes); }
-Gamepad read_gamepad() {
-    const auto sample = read_controller_sample();
+Gamepad read_gamepad(int controller) {
+    detail::OverlayInputAccess access;
+    auto sample = controller < 0 ? read_controller_sample() : ControllerSample{};
+    if (controller >= 0 && controller < 4) {
+        XINPUT_STATE raw{};
+        const auto get = xinput_get_state();
+        if (get && get(static_cast<DWORD>(controller), &raw) == ERROR_SUCCESS) {
+            sample.pad = raw.Gamepad; sample.device = 1u << controller;
+        }
+    } else if (controller == 4) {
+        const auto ps = read_playstation_pads();
+        if (ps.available) {
+            sample.pad = {ps.pad.buttons, ps.pad.left_trigger, ps.pad.right_trigger,
+                ps.pad.left_x, ps.pad.left_y, ps.pad.right_x, ps.pad.right_y};
+            sample.device = 0x100u;
+        }
+    }
     Gamepad out;
     if (!sample.device) return out;
     const auto axis = [](std::int16_t v) { return std::clamp(static_cast<float>(v) / 32767.0f, -1.0f, 1.0f); };
@@ -535,14 +591,14 @@ extern "C" unsigned DingoSDKOverlayReadPromptKeys() {
     const bool typing = s.visible.load() || s.console_visible.load() || s.editor_visible.load() || s.chat_visible.load() || s.hub_typing.load();
     if (!window || s.stop.load() || s.failed.load() || typing || !game_window_foreground(window)) return 0;
     unsigned keys{};
-    constexpr int wanted[]{VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE};
+    constexpr int wanted[]{VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_BACK};
     if (std::array<std::uint64_t, 4> held{}; sampled_keys(window, held)) {
-        for (unsigned bit = 0; bit < 4; ++bit)
+        for (unsigned bit = 0; bit < std::size(wanted); ++bit)
             if (held[wanted[bit] / 64] >> (wanted[bit] % 64) & 1) keys |= 1u << bit;
         return keys;
     }
     OverlayInputAccess access;
-    for (unsigned bit = 0; bit < 4; ++bit)
+    for (unsigned bit = 0; bit < std::size(wanted); ++bit)
         if (GetAsyncKeyState(wanted[bit]) & 0x8000) keys |= 1u << bit;
     return keys;
 }
@@ -587,7 +643,7 @@ static bool raw_mouse_live(const State& s) {
 }
 
 namespace dingosdk::overlay {
-bool read_mouse_look(MouseLook& output) noexcept {
+bool read_mouse_look(MouseLook& output, bool hold) noexcept {
     struct PreserveError { DWORD value = GetLastError(); ~PreserveError() { SetLastError(value); } } preserve_error;
     output = {};
     auto& s = state();
@@ -598,6 +654,57 @@ bool read_mouse_look(MouseLook& output) noexcept {
     if (!window || s.stop.load() || s.failed.load() || interactive_visible(s) || !game_window_foreground(window)) return false;
     output.x = x;
     output.y = y;
+    // Skate hands the mouse over in two ways, by the input it thinks the player uses. On a controller
+    // it takes raw packets and stops Windows' own pointer; on mouse and keyboard it lets the raw mouse
+    // go, and the pointer is free (seen 2026-11-16: a plugin's own view could not be turned with the
+    // mouse there, and a click went to whatever window the free pointer was over, which took the
+    // keyboard with it). Held, the pointer is kept at the window's middle, and with no raw movement
+    // its own movement from there is the look. (Client thread only, as the flight look's is.)
+    thread_local POINT previous{};
+    thread_local bool holding = false;
+    POINT current{};
+    if (hold && GetCursorPos(&current)) {
+        const auto time = s.raw_mouse_time.load();
+        // (Whenever no raw movement came this read: waiting 150 ms after the last raw packet, as it
+        // did, lost the pointer's movement each time Skate changed how it takes the mouse.)
+        // With no raw packets coming, the pointer's own movement is all there is, and it must be free to
+        // move. Skate keeps the pointer in a rectangle a pixel or so across while it takes the mouse raw;
+        // the overlay remembers that rectangle when its console or menu takes the pointer and puts it
+        // back when they close, by when Skate may have let the raw mouse go and will not set another
+        // (seen 2026-11-16: after the console or the Insert menu a plugin's view could not be turned with
+        // the mouse again). So a rectangle too small to move in is opened to the game's window, once
+        // raw packets have stopped. (Seldom: ClipCursor takes Windows' input lock.)
+        if (!time || GetTickCount64() > time + 300) {
+            RECT clip{};
+            RECT client{};
+            POINT corner{};
+            if (GetClipCursor(&clip) && (clip.right - clip.left < 64 || clip.bottom - clip.top < 64) && GetClientRect(window, &client) &&
+                ClientToScreen(window, &corner)) {
+                OffsetRect(&client, corner.x, corner.y);
+                ClipCursor(&client);
+            }
+        }
+        if (holding && x == 0 && y == 0) {
+            output.x = current.x - previous.x;
+            output.y = current.y - previous.y;
+        }
+        previous = current;
+        holding = true;
+        // (At the window's middle, with room to move every way. Held at its corner, to be out of the
+        // picture, it could not be moved right or down and the view would not turn that way. So it is
+        // not shown instead: while held, the window answers WM_SETCURSOR with no pointer, window_proc.)
+        s.pointer_held_until.store(GetTickCount64() + 300);
+        RECT bounds{};
+        if (GetClientRect(window, &bounds)) {
+            POINT center{(bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2};
+            // (Where the pointer then is, not where it was sent: Skate confines it on a controller,
+            // and the difference, taken for movement every tick, pushed the view steadily one way.)
+            POINT landed{};
+            if (ClientToScreen(window, &center) && SetCursorPos(center.x, center.y)) previous = GetCursorPos(&landed) ? landed : center;
+        }
+    } else {
+        holding = false;
+    }
     // The same notch can arrive both ways: the raw count where raw packets come in, else the message's.
     output.wheel = raw_mouse_live(s) && wheel_raw != 0 ? wheel_raw : wheel_message;
     return true;

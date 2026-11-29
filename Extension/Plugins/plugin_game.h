@@ -1,11 +1,20 @@
 #pragma once
+#include "plugin_ui_values.h"
 #include "plugin_effects.h"
 #include "plugin_wave.h"
+#include "plugin_object_physics.h"
+#include "plugin_skater_movement.h"
+#include "plugin_picture.h"
+#include "plugin_zip_file.h"
+#include "plugin_ui.h"
+#include "Extension/World/traffic_vehicles.h"
 #include "Engine/Core/Json/json.h"
 #include "Engine/Game/World/body_query.h"
 #include "Extension/AnimationStudio/anim_core.h"
 #include "Extension/Skater/pose_place.h"
 #include "Extension/Throwdowns/throwdown_kit.h"
+#include "Extension/UI/score_line.h"
+#include "Extension/UI/Overlay/screen_shader_file.h"
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -26,6 +35,8 @@
 namespace dingosdk::plugins {
 using Vec3 = std::array<float, 3>;
 inline constexpr char unavailable[] = "unavailable here";
+// A plugin's own line in skate.'s score HUD (reskate.hud.score_line; Extension/UI/score_line.h).
+using ScoreLine = score_line::Line;
 
 // The game's camera as it is now: where it is, the way it looks, and its vertical field of view.
 struct CameraView {
@@ -93,10 +104,12 @@ struct SoundStart {
     float volume{1}, pitch{1}, range{40}, throttle{}, speed{};
     bool loop{};
     std::optional<Vec3> position; // empty: at the local skater
+    bool listener{};              // at the listener itself: no falling off with distance
 };
 struct SoundChange {
     std::optional<float> volume, pitch, range, throttle, speed;
     std::optional<std::optional<Vec3>> position;
+    std::optional<bool> listener; // set with a position: whether it is "listener"
 };
 // What the local skater's physics did since the last tick (events.skater).
 struct SkaterNews {
@@ -201,10 +214,26 @@ struct ChatLine {
     std::string name, text;
     bool local{}, server{};
 };
+// A plugin's "/" command (reskate.chat.command), and one the player typed.
+struct ChatCommandInfo {
+    std::string plugin, name, args, help;
+};
+struct ChatCommandCall {
+    std::string name, arguments;
+};
 struct Track {
     bool available{}, playing{};
     std::string app, title, artist, album;
     std::uint64_t revision{};
+};
+// reskate.spatialize_music: the Spotify station's song between the speakers (each side's gain 0 to
+// 4, low-pass 0.04 to 1, the delay between ears -32 to 32 samples, room 0 to 0.65), and short world
+// loops silenced while it is on. Values arrive within those ranges.
+struct MusicSpatial {
+    float left{1}, right{1}, lpf_left{1}, lpf_right{1};
+    int itd{};
+    float env{};
+    bool mute_loops{true};
 };
 struct ThrowdownState {
     bool active{}, host{};
@@ -272,12 +301,19 @@ struct Progress {
 class Game {
 public:
     virtual ~Game() = default;
+    // Publish incremental, plugin-owned float models for authored game UI; unavailable on dedicated servers.
+    virtual std::string publish_ui_values(std::string_view, const ui_values::Values&) { return unavailable; }
     // ---- native bodies a plugin owns (reskate.world.physics; Extension/World/owned_bodies.h) ------
     // Owned by one VM instance, not by a reloadable plugin name. Client phase only; the typed
     // handles and epochs reach Lua only inside opaque userdata.
     // Generic deferred producer setup and readiness only; no owner or definition is kept.
     virtual std::string body_prepare() { return unavailable; }
     virtual std::string body_create(std::uint64_t, const owned_body::Definition&, owned_body::Handle&) { return unavailable; }
+    // create with options: true asks to re-activate one of this owner's own parked bodies before
+    // allocating, and the report says which happened (owned_bodies::create).
+    virtual std::string body_create_reusing(std::uint64_t, const owned_body::Definition&, owned_body::Handle&, bool, owned_body::CreateReport&) {
+        return unavailable;
+    }
     virtual std::string body_read(std::uint64_t, const owned_body::Handle&, owned_body::Sample&) { return unavailable; }
     // allowed is the VM's remaining native cast budget; the result counts every native call made.
     virtual body_query::Result body_probe_batch(std::uint64_t, const owned_body::Handle&, const body_query::Request&, unsigned) { return {}; }
@@ -289,6 +325,10 @@ public:
     virtual void body_release_all(std::uint64_t) {}
     // Client-only particles and projected materials. Handles are owned by their plugin.
     virtual std::uint64_t effect_create(std::string_view, const EffectRequest&) { return 0; }
+    // Asks for one of the game's effect bundles, so the named effect in it can be played.
+    virtual EffectBundleState effect_bundle(std::string_view, std::string_view /*bundle*/, std::string_view /*asset*/) {
+        return EffectBundleState::unavailable;
+    }
     virtual void effect_move(std::string_view, std::uint64_t, const EffectMatrix&) {}
     virtual void effect_stop(std::string_view, std::uint64_t) {}
     virtual void effect_opacity(std::string_view, std::uint64_t, float) {}
@@ -296,7 +336,25 @@ public:
     virtual std::vector<std::uint64_t> effects_live(std::string_view) { return {}; }
     virtual void effects_clear(std::string_view) {}
     virtual std::pair<bool, std::uint64_t> effects_state() { return {false, 0}; }
+    // The time of day forced on the map now (morning, noon, afternoon, evening, night, weatherday,
+    // weathernight), "default" for the level's own, or empty with no map.
+    virtual std::string time_of_day_now() { return {}; }
+    // The world controls the player has set in ReSkate's menu (fog, sky, wind and the detailed
+    // atmosphere values), one "key=value" a line; those at the level's own are left out.
+    virtual std::string world_controls_text() { return {}; }
+    // Atmosphere values (the detailed fog, sky and wind ones, as world_controls_text names them) set
+    // together, each a value as text or "default" for the level's own; saved in the player's profile
+    // as the menu's are. Empty, or what was refused.
+    virtual std::string set_atmosphere(const std::vector<std::pair<std::string, std::string>>&) { return unavailable; }
 
+    virtual std::string object_physics(std::string_view, std::uint64_t, const std::optional<ObjectPhysics>&) { return unavailable; }
+    virtual std::string object_velocity(std::string_view, std::uint64_t, const Vec3&) { return unavailable; }
+    virtual std::string object_pose(std::string_view, std::uint64_t, const Vec3&, const std::array<float, 4>&) { return unavailable; }
+    virtual std::optional<ObjectMotion> object_motion(std::string_view, std::uint64_t) { return std::nullopt; }
+    virtual std::optional<MarkerEvents> marker_events(std::string_view) { return std::nullopt; }
+    virtual std::optional<ObjectContact> object_contact(std::string_view, const Vec3&, const Vec3&) { return std::nullopt; }
+    // The local skater's movement (reskate.skater.movement); nil without a local skater.
+    virtual std::optional<SkaterMovement> skater_movement() { return std::nullopt; }
     // ---- the local skater ----------------------------------------------------------------------
     // Its physics state (100s riding, 200s in the air, 300 a wipeout, 400s grinding, 504 off the
     // board), or empty without a skater; and how many wipeouts it has had this session.
@@ -331,6 +389,19 @@ public:
         return unavailable;
     }
     virtual void entity_remove(std::string_view /*plugin*/, std::uint32_t) {}
+    // A copy of the local skater drawn with its root at a place (skater_copy.h; reskate.skater.copy), with
+    // its board or not; nullopt lets it go. Why not, or an empty text. Whether it is drawn now.
+    struct SkaterCopyPlace {
+        std::array<float, 3> position{};
+        bool board{};
+    };
+    virtual std::string skater_copy(std::string_view /*plugin*/, std::optional<SkaterCopyPlace>) { return unavailable; }
+    virtual bool skater_copy_shown() { return false; }
+    // A set piece of the game's own (world_entities.h set_piece; reskate.entities.piece): a light rig or a
+    // menu backdrop prefab at a transform, everything in it made. Why not, or an empty text.
+    virtual std::string piece_set(std::string_view /*plugin*/, std::uint32_t, std::string_view /*prefab*/, const std::array<float, 16>&) { return unavailable; }
+    virtual void piece_remove(std::string_view /*plugin*/, std::uint32_t) {}
+    virtual bool piece_ready(std::string_view /*plugin*/, std::uint32_t) { return false; }
     virtual void entity_clear(std::string_view /*plugin*/) {}
     virtual int entity_status(std::string_view /*plugin*/, std::uint32_t) { return 0; }
     virtual bool entities_ready(std::string_view /*plugin*/) { return false; }
@@ -360,12 +431,30 @@ public:
         bool object{};
         std::optional<std::array<float, 16>> matrix;
         std::string blueprint;
+        std::uint64_t vehicle_owner{};
+        std::uint64_t vehicle_root{};
     };
     virtual std::optional<WorldPick> world_pick(const Vec3& /*from*/, const Vec3& /*to*/) { return std::nullopt; }
+    // What the game's own map of the loaded level covers (reskate.world.map; the draw handler's
+    // d:game_map draws a part of it): its middle and its size in metres, its right the world's +x and
+    // its top the world's -z. Nothing for a level the game has no map of, or while it is being read.
+    struct MapArea {
+        Vec3 centre{}, size{};
+    };
+    virtual std::optional<MapArea> map_area() { return std::nullopt; }
+    virtual std::string vehicle_take(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t&) { return unavailable; }
+    virtual traffic_vehicles::Sample vehicle_read(std::uint64_t, std::uint64_t) { return {}; }
+    virtual std::string vehicle_set_pose(std::uint64_t, std::uint64_t, const traffic_vehicles::Pose&) { return unavailable; }
+    virtual bool vehicle_release(std::uint64_t, std::uint64_t) { return false; }
+    virtual void vehicle_release_all(std::uint64_t) {}
     // kind "tod" (key: morning, noon, afternoon, evening, night, weatherday, weathernight, default),
     // "control" (key: fog, fog_distance, sky_brightness, clouds, wind_strength, wind_direction,
     // traffic, pedestrians; value a number, -1 the default) or "park" (key: a lot, value a layout).
     virtual std::string set_environment(std::string_view, std::string_view, std::string_view) { return unavailable; }
+    // The world controls as the player's profile holds them now (the "control" keys above, -1 each one
+    // left to the level), so a plugin that changes one can put the player's own value back; empty
+    // without a profile.
+    virtual std::vector<std::pair<std::string, double>> world_controls() { return {}; }
     virtual std::vector<Destination> destinations() { return {}; }
     virtual std::vector<LevelInfo> levels() { return {}; }
     // kind "location" (a destination's id) or "level" (a level's asset); a guest is refused.
@@ -383,6 +472,31 @@ public:
     // any plugin hides them (at most 256 between them).
     virtual std::string hide_player(std::string_view /*plugin*/, std::uint64_t, bool /*hidden*/) { return unavailable; }
     virtual std::vector<std::uint64_t> hidden_players(std::string_view /*plugin*/) { return {}; }
+    // Another player's skater drawn somewhere else on this screen: the whole skater and its board
+    // turned to `rotation` (left out: as it is) and moved so that `joint` (left out: where it stands)
+    // is at `position`; nothing: where their game has it again. Only what is drawn here changes (at
+    // most 64 between the plugins).
+    struct SkaterPlacement {
+        Vec3 position{};
+        std::optional<std::array<float, 4>> rotation;
+        std::optional<std::uint16_t> joint;
+        bool board{true}; // false: their board is not drawn
+    };
+    virtual std::string place_player(std::string_view /*plugin*/, std::uint64_t, std::optional<SkaterPlacement>) { return unavailable; }
+    // What another player wears, as their game sent it: the item names of their skater and of their
+    // board. Nothing until their outfit has arrived.
+    struct PlayerOutfit {
+        std::vector<std::string> skater, board;
+    };
+    virtual std::optional<PlayerOutfit> player_outfit(std::uint64_t) { return std::nullopt; }
+    // Items shown on other players, on this screen, as items this PC does not have are (a stand-in,
+    // the default or nothing): the plugin's whole list, on everyone and on some players, which
+    // replaces the one before. Empty lists take it away. Any case matches.
+    struct HiddenItems {
+        std::vector<std::string> everyone;
+        std::vector<std::pair<std::uint64_t, std::vector<std::string>>> players;
+    };
+    virtual std::string hide_items(std::string_view /*plugin*/, HiddenItems) { return unavailable; }
     // A short tag beside a player's nametag, the plugin's own (empty text takes it away).
     virtual void set_nametag(std::string_view /*plugin*/, std::uint64_t, std::string, std::uint32_t) {}
     // The names over the other players held off while any plugin asks (chat bubbles still show).
@@ -394,6 +508,11 @@ public:
     virtual std::string send_chat(std::string_view) { return unavailable; }
     // A line in this player's chat only, under the plugin's name with a "Plugin" tag.
     virtual std::string local_chat(std::string_view /*plugin*/, std::string_view, std::uint32_t /*colour, 0 the usual*/) { return unavailable; }
+    // The "/" commands the plugins have now, for /help and the chat's "/" list (the whole list each
+    // time it changes); and the ones the player typed since the last call. A typed one stays on this
+    // PC: it is not sent to the server.
+    virtual void set_chat_commands(std::vector<ChatCommandInfo>) {}
+    virtual std::vector<ChatCommandCall> take_chat_commands() { return {}; }
     virtual ThrowdownState throwdowns() { return {}; }
     // A drop the local player hosts where the skater stands, for chosen players of the session
     // (`series` "JamSession", "SpotBattle" or "ThrowdownSkate"): they see it and join it with the
@@ -428,7 +547,9 @@ public:
     struct MouseMotion {
         double x{}, y{}, wheel{};
     };
-    virtual std::optional<MouseMotion> mouse_motion(std::string_view /*plugin*/) { return std::nullopt; }
+    // `hold`: the pointer is kept at the middle of the game's window while it is read (it cannot
+    // leave the window), and its own movement is the look where the game takes no raw mouse.
+    virtual std::optional<MouseMotion> mouse_motion(std::string_view /*plugin*/, bool /*hold*/ = false) { return std::nullopt; }
     // The mouse over the game window while a plugin's screen is open (reskate.input.cursor): where
     // (pixels from the top left), its buttons, the wheel's notches since the last read, and whether
     // it is over the screen's own panel.
@@ -443,12 +564,20 @@ public:
     // The game menu's character room (Extension/World/character_room.h; reskate.room): walked to, the
     // local skater shown in it once there, and walked back from. One plugin at a time. state: "idle",
     // "opening", "open", "leaving" or "failed" (with why).
-    virtual std::string room_open(std::string_view /*plugin*/) { return unavailable; }
+    // `quiet`: the game's own interface is not drawn while the plugin has the room (its menu is walked
+    // and stays open, unseen), for a plugin that shows a screen of its own over the room.
+    virtual std::string room_open(std::string_view /*plugin*/, bool /*quiet*/ = false) { return unavailable; }
     virtual void room_leave(std::string_view /*plugin*/) {}
     struct RoomState {
         std::string state, why;
     };
     virtual RoomState room_state(std::string_view /*plugin*/) { return {"idle", {}}; }
+    // The room's set and lights shown without the game's menu (character_room::show_set; reskate.room.show):
+    // `skater`, the local skater is drawn on its floor as well. One plugin at a time, the one that has
+    // the room if one has. Returns why not, or an empty text.
+    virtual std::string room_show(std::string_view /*plugin*/, bool /*on*/, bool /*skater*/) { return unavailable; }
+    // The spot on the room's floor where its skater stands.
+    virtual std::array<float, 3> room_place() { return {}; }
     // The game menu's preview (the skater on the Skaters page, the board on a Board tab) turned by a
     // stick of a stand-in pad: `value` -1..1 of the stick held for 300 ms (call it every tick), 0 lets
     // go; `stick` 0 left x, 1 left y, 2 right x, 3 right y. Only while the game's menu is open.
@@ -468,6 +597,17 @@ public:
         bool known{}; // The native screen model was resolved; false is not a known closed menu.
     };
     virtual GameMenu game_menu() { return {}; }
+    // What is up over the game (reskate.menu.state and the menu_changed event): the game's own
+    // pause menu, on any of its pages; ReSkate's menu, its window or one of its pages in the pause
+    // menu (`page`: "multiplayer", "mod_options" or "mod_manager", empty for none); and the replay
+    // editor. Read every tick while a plugin has the menu permission, so it should be cheap.
+    struct MenuState {
+        bool pause{}, reskate{}, replay_editor{};
+        std::string page;
+        bool known{}; // The native screen model was resolved, as for GameMenu; false is not a known closed pause menu.
+        bool operator==(const MenuState&) const = default;
+    };
+    virtual MenuState menu_state() { return {}; }
     // The customization grid that has the focus (Extension/Customization/item_browser.h), when one does.
     struct MenuGrid {
         std::string focused, title, category; // the highlighted item: key, title, catalog category
@@ -481,6 +621,29 @@ public:
     // give it back; and the tiles it marks with the game's check. Empty when taken, else why not.
     virtual std::string grid_show(std::string_view /*plugin*/, std::optional<std::vector<std::string>> /*keys*/) { return unavailable; }
     virtual void grid_mark(std::string_view /*plugin*/, std::vector<std::string> /*keys*/) {}
+    // Where an item key comes from (Customization/item_origins.h). `ready` is false until the merge
+    // file has been read and the content catalogues are available: until then a key is not a game
+    // item. `from_mod` is the winning mod; `game` means the game itself ships the key.
+    struct ItemFact {
+        bool from_mod{};
+        bool game{};
+        std::string folder, title, author, version;
+    };
+    struct ItemFacts {
+        bool ready{};
+        std::vector<ItemFact> facts;
+    };
+    virtual ItemFacts item_facts(const std::vector<std::string>& /*keys*/) { return {}; }
+    // The player's starred items. `ready` false, with `why`, means the set has not been read, which
+    // is not an empty set. `generation` changes when the set does.
+    struct MenuFavorites {
+        bool ready{};
+        std::string why;
+        std::vector<std::string> keys;
+        std::uint64_t generation{};
+    };
+    virtual MenuFavorites menu_favorites() { return {false, "not loaded"}; }
+    virtual std::uint64_t favorites_generation() { return 0; }
     // ---- capture: the screen as the game draws it (Extension/Rendering/Capture) ---------------------
     // One plugin records at a time; frames are numbered from 0 as they are taken.
     struct CaptureStart {
@@ -559,6 +722,9 @@ public:
     // the ticker's label `from` shown as `to` (empty: that label is the game's again), and the next
     // trick with one of `from`'s ids, within `within_ms`, recorded as `to`. Empty when done, else why not.
     virtual std::string trick_label(std::string_view /*plugin*/, std::string_view /*from*/, std::string_view /*to*/) { return unavailable; }
+    virtual std::string trick_record_as(std::string_view /*plugin*/, std::vector<std::uint32_t> /*from*/, std::uint32_t /*to*/, int /*within_ms*/) {
+        return unavailable;
+    }
     // ---- strings: the text the game shows for its ids (Extension/Localization/text_overrides.h) ----
     // Each key (an id, or "#" and 1 to 8 hex digits for one known by its hash) shown as its UTF-8
     // text, checked by the API; stored over the next ticks. Empty when taken, else why not.
@@ -582,9 +748,6 @@ public:
     virtual std::string content_read(std::string_view /*mod*/, std::string_view /*folder*/, std::string_view /*path*/, std::string& /*text*/) {
         return unavailable;
     }
-    virtual std::string trick_record_as(std::string_view /*plugin*/, std::vector<std::uint32_t> /*from*/, std::uint32_t /*to*/, int /*within_ms*/) {
-        return unavailable;
-    }
     // ---- files: the plugin's own data folder, <game>/Mods/.reskate_plugin_data/<plugin>/ -----------
     // Paths are relative to it and already checked (plugin_manifest.h's safe_relative_path). A listing
     // names the files and folders in `folder` (empty: the top), folders ending in "/".
@@ -592,6 +755,27 @@ public:
     virtual std::string files_read(std::string_view /*plugin*/, std::string_view /*path*/, std::string& /*text*/) { return unavailable; }
     virtual std::string files_write(std::string_view /*plugin*/, std::string_view /*path*/, std::string_view /*text*/) { return unavailable; }
     virtual std::string files_remove(std::string_view /*plugin*/, std::string_view /*path*/) { return unavailable; }
+    // Where a file of the data folder is on disk, and a number that changes when it is written again
+    // (0: there is no such file), for what reads it elsewhere (the overlay's pictures). Empty when
+    // found, else why not.
+    virtual std::string files_place(std::string_view /*plugin*/, std::string_view /*path*/, std::filesystem::path& /*file*/, std::uint64_t& /*stamp*/) {
+        return unavailable;
+    }
+    // A file or a folder there: its size (0 for a folder), when it was written (seconds since 1970) and
+    // which it is. "not found" when there is none.
+    struct FileInfo {
+        std::uint64_t size{};
+        double modified{};
+        bool folder{};
+    };
+    virtual std::string files_info(std::string_view /*plugin*/, std::string_view /*path*/, FileInfo&) { return unavailable; }
+    // A file or a folder moved (in place of a file there, never of a folder), a file copied, a file's
+    // time set, files and folders put in the Recycle Bin (all or none), and a file's SHA-256 in hex.
+    virtual std::string files_move(std::string_view /*plugin*/, std::string_view /*from*/, std::string_view /*to*/) { return unavailable; }
+    virtual std::string files_copy(std::string_view /*plugin*/, std::string_view /*from*/, std::string_view /*to*/) { return unavailable; }
+    virtual std::string files_touch(std::string_view /*plugin*/, std::string_view /*path*/, double /*modified*/) { return unavailable; }
+    virtual std::string files_recycle(std::string_view /*plugin*/, const std::vector<std::string>& /*paths*/) { return unavailable; }
+    virtual std::string files_hash(std::string_view /*plugin*/, std::string_view /*path*/, std::string& /*digest*/) { return unavailable; }
     // The data folder (or a folder in it) opened in the player's file manager.
     virtual std::string files_reveal(std::string_view /*plugin*/, std::string_view /*folder*/) { return unavailable; }
     // The same, for a file up to `most` bytes (an animation clip's, say).
@@ -600,6 +784,35 @@ public:
     }
     virtual std::string files_write_bytes(std::string_view plugin, std::string_view path, std::string_view bytes, std::size_t /*most*/) {
         return files_write(plugin, path, bytes);
+    }
+    // ---- a zip that is a file of the data folder (plugin_zip_file.h; reskate.zip.list, reskate.files.unzip) ----
+    // Its files, read from its directory alone: nothing is unpacked. Empty when read, else why not.
+    virtual std::string zip_list(std::string_view /*plugin*/, std::string_view /*path*/, std::vector<zip_file::Entry>& /*entries*/) { return unavailable; }
+    // The request's files unpacked off this thread into its folder, all of them or none. Why it cannot
+    // be started, or an empty text: then `job` says how it went once it is done (the plugin's next tick
+    // calls back with it), and a job that is abandoned meanwhile stops and removes what it wrote.
+    virtual std::string files_unzip(std::string_view /*plugin*/, zip_file::Request, std::shared_ptr<zip_file::Job>) { return unavailable; }
+    // ---- picture: a picture composed from drawing steps (plugin_picture.h; reskate.picture) -----------
+    // The request drawn off this thread and written as a PNG at its path in the data folder, whole or
+    // not at all. Why it cannot be started, or an empty text: then `job` says how it went once it is
+    // done (the plugin's next tick calls back with it).
+    virtual std::string picture_make(std::string_view /*plugin*/, picture::Request, std::shared_ptr<picture::Job>) { return unavailable; }
+    // How wide a line of text is in a font of the plugin's package, in pixels, as a text step lays
+    // it out; nothing when the font cannot be read.
+    virtual std::optional<double> picture_text_width(std::string_view /*plugin*/, const picture::File& /*font*/, std::string_view /*text*/, float /*size*/) {
+        return std::nullopt;
+    }
+    // The size in pixels of a picture of the package or of the data folder; nothing for one a step
+    // would not draw.
+    virtual std::optional<std::pair<std::uint32_t, std::uint32_t>> picture_size(std::string_view /*plugin*/, const picture::File&) { return std::nullopt; }
+    // ---- a plugin's own fonts (its manifest's "fonts"; style.font in a drawn text) -----------------------
+    // The metrics of a font file of the plugin's package, for d:measure and d:glyph, as the overlay
+    // draws a text in it: each character's advance, with no kerning (plugin_ui.h's FontMetrics, `own`).
+    // `path` is the font's in the package and `file` where that is on disk. Nothing when the font
+    // cannot be read: the plugin's texts in it are then set in "body". Asked once a font a load.
+    virtual std::shared_ptr<const plugin_ui::detail::FontMetrics> plugin_font_metrics(std::string_view /*plugin*/, std::string_view /*path*/,
+                                                                                      const std::filesystem::path& /*file*/) {
+        return nullptr;
     }
     // ---- ui.dialog -----------------------------------------------------------------------------------
     // One dialog at a time over the game; the same id again updates it (what was typed is kept).
@@ -622,6 +835,9 @@ public:
     // then the outside player's song is the one heard), and "next" for it.
     virtual std::optional<Track> game_track() { return std::nullopt; }
     virtual std::string game_music(std::string_view) { return unavailable; }
+    // The station's song spatialized for about 2 s (a plugin renews it each tick), or off for none;
+    // whether it is on now.
+    virtual bool spatialize_music(std::optional<MusicSpatial>) { return false; }
     virtual Progress progress() { return {}; }
     virtual std::optional<std::string> setting(std::string_view) { return std::nullopt; }
     virtual std::vector<std::string> setting_names() { return {}; }
@@ -652,6 +868,11 @@ public:
     virtual std::vector<CycleNews> take_camera_cycle() { return {}; }
     // Holds the skater where it is (noclip, with no input), while any plugin asks.
     virtual std::string freeze(std::string_view /*plugin*/, bool) { return unavailable; }
+    // The local skater's sounds as on the surface a physics material word names, wherever it is, in the
+    // sound's material fields `fields` (bit i: field i + 1); nothing: each surface its own. One plugin at a time.
+    virtual std::string skater_surface_sound(std::string_view /*plugin*/, std::optional<std::uint32_t>, std::uint32_t /*fields*/ = ~0U) {
+        return unavailable;
+    }
     // ---- the session's authority (plugins' server copies) --------------------------------------------
     // Drops a player from the session; a chat line to everyone; one to one player (a dedicated
     // server's only: a lobby has no private chat); moves a player's skater (their game does the move).
@@ -736,7 +957,6 @@ public:
     // One plugin plays at a time; none while a throwdown runs. A replacement plays when the game does
     // `trick` ("kickflip") with that pop ("" any, "low", "mid", "high"); a null clip takes it away.
     using ClipRef = std::shared_ptr<const anim_studio::Clip>;
-    // `at`: seconds into the clip it starts from; `paused`: held there (seek and pause move it).
     // The game's own animations (Extension/AnimationStudio/game_clips.h): the names containing `containing`
     // (lower case), at most `most`; and one read as a clip. Empty, and why, while they are still read or
     // when that one is not a clip on the skater's rig.
@@ -756,6 +976,7 @@ public:
         why = unavailable;
         return nullptr;
     }
+    // `at`: seconds into the clip it starts from; `paused`: held there (seek and pause move it).
     virtual std::string play_clip(std::string_view /*plugin*/, ClipRef, float /*speed*/, float /*blend*/, bool /*loop*/, float /*at*/, bool /*paused*/,
                                   bool /*floor*/) {
         return unavailable;
@@ -785,6 +1006,9 @@ public:
     struct Carry {
         bool left{}, both{};
         Vec3 front{};
+        Vec3 support{}; // with both: the other hand moved from where it takes the item, in the item's frame
+        bool exact{};   // the front held at `front` itself, not on the aim's own sweep
+        std::optional<Vec3> look_at; // the face turned to look at this point
         std::array<float, 4> aim{0, 0, 0, 1};
         Vec3 front_from_grip{};
         // Worn on the hand: the item's rotation in the hand joint's frame, and its grip from the hand joint.
@@ -800,13 +1024,16 @@ public:
     struct JointOffset {
         std::uint16_t joint{};
         std::array<float, 4> rotation{0, 0, 0, 1};
-        float scale{1};
+        Vec3 scale{1, 1, 1}; // each of its own axes
         Vec3 offset{}; // added to its position, in its parent's frame
         std::optional<pose_place::Place> place; // set instead of added, after the above
+        std::optional<Vec3> scale_to;           // its scale set to this, not multiplied
         bool keep_children{};                   // its children stay where they were in the world
     };
     // The joints come in the order they are posed in (pose_place::order).
-    virtual std::string skater_pose(std::string_view /*plugin*/, const std::vector<JointOffset>&, float /*weight*/, Shown /*shown*/) {
+    // `still`: the game's animation is held under the pose (the body as it stood when the pose first
+    // asked), so none of the game's idle moves a joint the pose leaves alone.
+    virtual std::string skater_pose(std::string_view /*plugin*/, const std::vector<JointOffset>&, float /*weight*/, Shown /*shown*/, bool /*still*/ = false) {
         return unavailable;
     }
     // Where a hand joint of the local skater is in the world, as last evaluated (after any reach).
@@ -824,6 +1051,13 @@ public:
         float scale{1};
     };
     virtual std::optional<JointPlace> skater_joint(std::uint64_t /*player*/, std::uint16_t /*joint*/) { return std::nullopt; }
+    // The local skater's whole pose as the game animated it in its last update, before anything of a
+    // plugin's: 10 floats a joint (scale x y z, rotation x y z w, position x y z, each joint in its
+    // parent's frame: a clip file's joint). Empty without a skater, and on the first ask: asking keeps it
+    // read for two seconds.
+    virtual std::vector<float> skater_local_pose() { return {}; }
+    // The same pose as it last went to the renderer: after the game's body physics, before a plugin's pose.
+    virtual std::vector<float> skater_drawn_pose() { return {}; }
     // The physics tuning's values, as the trainer has them (Extension/Trainer/trainer.h): read,
     // found by words, and set over the player's own while the plugin keeps them (never saved).
     struct Tuning {
@@ -837,6 +1071,9 @@ public:
     }
     virtual std::vector<Tuning> find_tuning(std::string_view /*text*/, std::size_t /*most*/) { return {}; }
     virtual std::string tune(std::string_view /*plugin*/, std::string_view /*id*/, std::optional<double> /*value*/) { return unavailable; }
+    // The plugin's preset held in the trainer (trainer::plugin_preset): no values lets go. Empty when done, else why not.
+    virtual std::string trainer_preset(std::string_view /*plugin*/, std::string_view /*name*/,
+                                       std::optional<std::map<std::string, double, std::less<>>> /*values*/) { return unavailable; }
     virtual std::string replace_trick(std::string_view /*plugin*/, std::string /*trick*/, std::string /*pop*/, ClipRef, float /*speed*/) {
         return unavailable;
     }
@@ -872,6 +1109,18 @@ public:
         std::string note;
     };
     virtual OnTop outfit_on_top_state(std::string_view /*plugin*/) { return {}; }
+    // What this PC shows in place of other players' items it does not have (their cosmetics mods;
+    // Extension/Multiplayer/Remote/stand_ins.h): `items` the ones that may stand in (empty: every
+    // installed item that fits), the first that fits or one at random, on the skater, the board or
+    // both. nullopt: the game's defaults again. Empty when set, else why not.
+    struct StandIns {
+        bool random{};
+        int parts{}; // 0 both, 1 skater, 2 board
+        std::vector<std::string> items;
+        std::vector<std::string> exclude; // never to stand in: names, or a name's start and "*"
+        std::uint32_t seed{};
+    };
+    virtual std::string outfit_stand_ins(std::string_view /*plugin*/, std::optional<StandIns>) { return unavailable; }
     virtual std::vector<WornItem> board_parts() { return {}; }
     // An item's title as the game shows it (its catalog's, the one an item grid showed, or its key
     // made readable).
@@ -884,6 +1133,24 @@ public:
     };
     virtual std::optional<std::array<BoardBone, 16>> board_bones() { return std::nullopt; }
     virtual std::string board_set(std::string_view /*plugin*/, int, const BoardBone&, bool /*world*/) { return unavailable; }
+    // The whole local board drawn with its deck's mount at a place, `weight` of the way from where the game has
+    // it (Extension/Skater/skater_animation.h board_mount): in the world, or in the skater's placement frame.
+    // Held 0.3 s; nothing ends it. One plugin at a time.
+    struct BoardMount {
+        Vec3 position{};
+        std::array<float, 4> rotation{0, 0, 0, 1};
+        bool with_skater{};
+        float weight{1};
+        // Bones under the deck's mount (3 to 15) placed in their parent's frame while the board is mounted;
+        // the others ride the deck as they stood when the board was taken.
+        struct Bone {
+            int bone{};
+            std::optional<Vec3> position;
+            std::optional<std::array<float, 4>> rotation;
+        };
+        std::vector<Bone> bones;
+    };
+    virtual std::string board_mount(std::string_view /*plugin*/, std::optional<BoardMount>) { return unavailable; }
     // `everyone`: hidden from the other players too, not only on this screen.
     virtual std::string board_hide(std::string_view /*plugin*/, int, bool /*everyone*/) { return unavailable; }
     virtual void board_clear(std::string_view /*plugin*/, int /*bone, -1: all*/) {}
@@ -910,13 +1177,13 @@ public:
         // yet: `value` is the default its shader has; set_parameter adds it.
         bool inherited{};
     };
-    virtual std::optional<std::vector<BoardParameter>> board_parameters(int /*part*/) { return std::nullopt; }
+    virtual std::optional<std::vector<BoardParameter>> board_parameters(int /*part*/, bool /*preview*/ = false) { return std::nullopt; }
     // A colour (`colour`, all three) or a number (value[0]) held there until cleared; empty when held.
-    virtual std::string board_set_parameter(std::string_view /*plugin*/, int /*part*/, std::uint64_t, std::array<float, 3>, bool /*colour*/) {
+    virtual std::string board_set_parameter(std::string_view /*plugin*/, int /*part*/, std::uint64_t, std::array<float, 3>, bool /*colour*/, bool /*preview*/ = false) {
         return unavailable;
     }
     // Part -1: every part; no key: every key.
-    virtual void board_clear_parameter(std::string_view /*plugin*/, int /*part*/, std::optional<std::uint64_t>) {}
+    virtual void board_clear_parameter(std::string_view /*plugin*/, int /*part*/, std::optional<std::uint64_t>, bool /*preview*/ = false) {}
     // ---- variants: of the plugin's own mod (Engine/Vfs/mod_list.h Variants) -----------------------------
     struct VariantState {
         std::vector<std::string> installed; // its "order" first
@@ -925,8 +1192,10 @@ public:
     };
     // Empty when the mod declares no variants.
     virtual std::optional<VariantState> variants(std::string_view /*plugin*/, const std::filesystem::path& /*package*/) { return std::nullopt; }
-    // The variant saved as the mod's choice, the mods applied again and the level loaded again with it.
-    virtual std::string choose_variant(std::string_view /*plugin*/, const std::filesystem::path& /*package*/, std::string_view /*variant*/) {
+    // The variant saved as the mod's choice, and (now) the mods applied again and the level loaded
+    // again with it; without now, it only waits for the next launch.
+    virtual std::string choose_variant(std::string_view /*plugin*/, const std::filesystem::path& /*package*/, std::string_view /*variant*/,
+                                       bool /*now*/ = true) {
         return unavailable;
     }
     // ---- the skater's physics -----------------------------------------------------------------------
@@ -943,6 +1212,11 @@ public:
     virtual std::string hide_skater(std::string_view /*plugin*/, bool) { return unavailable; }
     // skate.'s bottom left HUD hidden while any plugin asks; false keeps the plugin ready to hide it.
     virtual std::string hud_corner(std::string_view /*plugin*/, bool) { return unavailable; }
+    // A plugin's own line shown in skate.'s score HUD at the bottom left while it sets it again within
+    // 500 ms, display only (it never counts); nullopt clears it. One plugin's line at a time; never in
+    // a multiplayer session, a throwdown or match, a challenge or activity, the replay editor or a
+    // menu, and it yields to skate.'s own line and to a hidden corner (Extension/UI/score_line_hud.h).
+    virtual std::string score_line(std::string_view /*plugin*/, const std::optional<ScoreLine>&) { return unavailable; }
     // The game run at `speed` (0.05 to 1; 1 drops the ask) while it is the slowest asked; never in a
     // multiplayer session. And the speed it runs at for plugins now.
     virtual std::string game_speed(std::string_view /*plugin*/, float) { return unavailable; }
@@ -952,33 +1226,78 @@ public:
     // launch comes back from take_launches.
     virtual std::string shape_launch(std::string_view /*plugin*/, std::string_view /*from*/, std::optional<LaunchShape>) { return unavailable; }
     virtual std::vector<LaunchNews> take_launches() { return {}; }
-    // Pad controls kept from the game while any plugin asks: the triggers, and the left stick's
-    // left/right while the skater grinds.
     // The skater carried up to a speed (m/s, 0 off) for the next 300 ms, eased down to it with may_slow.
     virtual std::string cruise(std::string_view /*plugin*/, float /*speed*/, bool /*may_slow*/) { return unavailable; }
     // The board's velocity set (or `add`ed to) by the next physics step with the skater on its board,
     // within 500 ms.
     virtual std::string set_velocity(std::string_view /*plugin*/, const Vec3& /*velocity*/, bool /*add*/) { return unavailable; }
+    // The skater this plugin holds (freeze) flown at `velocity` (m/s, in the world) for the next 300 ms;
+    // nothing: let go of, hovering as held.
+    virtual std::string fly(std::string_view /*plugin*/, std::optional<Vec3> /*velocity*/) { return unavailable; }
+    // This plugin asked for the skater held (freeze) and the game has it held now.
+    virtual bool skater_held(std::string_view /*plugin*/) { return false; }
+    // Flip tricks in the air turn at `factor` times their speed for the next 300 ms (1 ends it).
+    virtual std::string flip_speed(std::string_view /*plugin*/, float /*factor*/) { return unavailable; }
     // What of the pad the game does not see (reskate.input.hide): the triggers, the left stick's
-    // sideways while grinding, the right stick and the stick clicks.
+    // sideways while grinding, the right stick, the stick clicks, and buttons (XInput's bits; never
+    // Start, which stays the player's way to the pause menu).
     struct PadHidden {
         bool left_trigger{}, right_trigger{}, left_x_grinding{}, right_stick{}, left_stick_click{}, right_stick_click{};
+        std::uint16_t buttons{};
     };
     virtual std::string hide_pad(std::string_view /*plugin*/, const PadHidden&) { return unavailable; }
     // A camcorder look over the game's picture (reskate.screen.look; Extension/UI/Overlay/screen_look.h
     // says what each is) for the next 300 ms; empty ends it. One plugin at a time.
     struct ScreenLook {
         float bend{}, fov{60}, age{};
+        float edge_blur{}, edge_start{0.45f}; // soft towards the edges: how much (0 none), and from how far out
         bool bars{}, hood{}, grade{}, soft{}, scanlines{}, grain{}, dropouts{}, head_switching{}, tracking{}, smear{}, iris{};
+        // How strongly each of these is drawn while on, 0..1 (strengths = {grade = 0.6, ...}; 1 when not given).
+        float bars_strength{1}, hood_strength{1}, grade_strength{1}, soft_strength{1}, scanlines_strength{1}, grain_strength{1},
+            dropouts_strength{1}, head_switching_strength{1}, smear_strength{1};
         double rolling{-1};
+        // tone = {dark, bright, curve, noise}: the picture by its brightness alone, between two colours.
+        bool tone{};
+        std::array<float, 3> tone_dark{}, tone_bright{1, 1, 1};
+        float tone_curve{1}, tone_noise{};
         std::array<std::string, 5> text;
     };
     virtual std::string screen_look(std::string_view /*plugin*/, std::optional<ScreenLook>) { return unavailable; }
+    // The plugin's own pixel shader over the game's picture (reskate.screen.shader; Extension/UI/Overlay/screen_shader.h):
+    // `file` its path in the package, `bytes` its content as checked (screen_shader::check_file), `values` the numbers
+    // it is given. None: the plugin's ends. Empty, or why it is not drawn.
+    struct ScreenShader {
+        std::string file;
+        std::shared_ptr<const std::string> bytes;
+        screen_shader::Kind kind{};
+        std::array<float, screen_shader::value_count> values{};
+    };
+    virtual std::string screen_shader(std::string_view /*plugin*/, std::optional<ScreenShader>) { return unavailable; }
+    // The plugin's own pixel shader in the game's lit picture of the world, before its UI (reskate.world.shader;
+    // Extension/UI/Overlay/world_shader.h): as ScreenShader, and whether the ground heights are measured for it. On until
+    // none. Empty, or why it is not drawn.
+    struct WorldShader {
+        std::string file;
+        std::shared_ptr<const std::string> bytes;
+        screen_shader::Kind kind{};
+        std::array<float, screen_shader::value_count> values{};
+        bool heights{};
+    };
+    virtual std::string world_shader(std::string_view /*plugin*/, std::optional<WorldShader>) { return unavailable; }
+    // Its data (float4s, at most 64 KB; none: none), where its near distance is measured (for 300 ms), and its average
+    // time a frame on the GPU (milliseconds), once known.
+    virtual std::string world_shader_data(std::string_view /*plugin*/, std::shared_ptr<const std::string>) { return unavailable; }
+    virtual void world_shader_anchor(std::string_view /*plugin*/, std::optional<Vec3>) {}
+    virtual std::optional<double> world_shader_cost(std::string_view /*plugin*/) { return std::nullopt; }
+    // The world shader's clock (its reskate_clock.x): seconds, from 0 again every 1000.
+    virtual double world_shader_clock() { return 0; }
     // A hand slaps the lens, while this plugin has the look.
     virtual std::string screen_slap(std::string_view /*plugin*/) { return unavailable; }
     // The skater bails as from a slam of `force` (0.5 to 3); not in a throwdown. While No Bail protects
     // the skater the wipeout is dropped, as any other is.
     virtual std::string wipeout(float /*force*/) { return unavailable; }
+    // The game's skydive for a skater falling on foot; asked every tick.
+    virtual std::string skydive() { return unavailable; }
     // ---- audio: plugins' own sounds, in a level ---------------------------------------------------------
     // Its id, or 0 when the plugin plays 8 already (or there is no level).
     virtual std::uint64_t play_sound(std::string_view /*plugin*/, SoundStart) { return 0; }
@@ -990,7 +1309,28 @@ public:
     // focus. Capture keeps the game from the controller too, for 250 ms a call (renewed each tick),
     // and only while the plugin's camera is shown.
     virtual std::optional<FlightInput> flight_input(std::string_view /*plugin*/) { return std::nullopt; }
-    virtual std::optional<PadInput> gamepad() { return std::nullopt; }
+    struct RailTarget { bool available{}, targeting{}; Vec3 direction{}; };
+    virtual std::optional<RailTarget> rail_target() { return std::nullopt; }
+    virtual std::string select_rail_target(std::string_view, std::optional<int>, bool) { return unavailable; }
+    struct SkaterFrame { Vec3 position{}, forward{}; bool backwards{}, mirrored{}, fakie{}, basis{}; std::uint64_t serial{}; };
+    virtual std::optional<SkaterFrame> skater_frame() { return std::nullopt; }
+    // A read-only snapshot. Missing flags are unknown, not false; the trick remains the base flip.
+    struct FlipState {
+        std::uint32_t trick{};
+        std::optional<bool> underflip_anim, underflip_state, underflip_window;
+    };
+    virtual std::optional<FlipState> flip_state() { return std::nullopt; }
+    // `listed`: among the values the rider's animation graph lists, so whether it is an output is known.
+    struct AnimationValue { std::string name; double value{}; bool boolean{}, output{}, listed{true}; };
+    virtual std::vector<AnimationValue> animation_values() { return {}; }
+    // The ones named, wherever the game keeps them: a name the graph does not list is looked for among every value
+    // the game has (on `level`: what is found is a level's own). One the rider does not hold is left out.
+    virtual std::vector<AnimationValue> animation_values(const std::vector<std::string>& /*names*/, std::string_view /*level*/) { return {}; }
+    virtual std::string set_animation_value(std::string_view, double) { return unavailable; }
+    virtual std::optional<bool> gameplay_option(std::string_view) { return std::nullopt; }
+    virtual std::string hold_gameplay_option(std::string_view, std::string_view, std::optional<bool>) { return unavailable; }
+    virtual std::optional<PadInput> gamepad(int /*controller*/ = -1) { return std::nullopt; }
+    virtual std::string write_pad(std::string_view /*plugin*/, unsigned /*controller*/, std::optional<PadInput>) { return unavailable; }
     // The first controller (a radio first), or with device >= 0 that one (StickDevice::device).
     // Neither ever waits on Windows: a thread of ReSkate's reads the controllers.
     virtual std::optional<StickInput> joystick(int /*device*/ = -1) { return std::nullopt; }
