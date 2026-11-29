@@ -1161,7 +1161,7 @@ int main(int argc, char** argv) try {
     }
     // The merge writes Mods/.reskate into the root: never into a store's own install.
     for (const auto& part : fs::path(argv[1]))
-        if (lower(part.string()) == "steamapps") {
+        if (ascii_lower(part.string()) == "steamapps") {
             std::cout << "The data root is inside a Steam library; the audit writes Mods/.reskate there, so it only "
                          "runs on a copy (ReSkate's own game folder or a scratch copy). Skipped.\n";
             return 0;
