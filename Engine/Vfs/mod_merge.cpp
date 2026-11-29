@@ -556,25 +556,48 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
         } stopOnExit{stopJobs};
         const std::size_t wantedWorkers = jobs.size() < 2 ? 0
             : std::min<std::size_t>({jobs.size(), options.live ? std::max(1U, cores / 2) : cores, options.live ? 6U : 8U});
+        // Workers still alive. The waiter below uses it to notice when every worker has stopped while
+        // the job it needs is still not done (a worker that claimed a job and then skipped it on
+        // stopJobs), and fail loudly instead of waiting on that job forever. Changed only under
+        // jobsMutex, which the waiter's check holds: a worker's last decrement and notify can then
+        // never fall between the waiter's check and its sleep.
+        std::size_t activeWorkers{};
         try {
             // Threads of their own, not the system's pool: the launcher holds the pool's
             // threads back while the game starts (see world_layer_scan.cpp).
-            for (std::size_t index = 0; index < wantedWorkers; ++index)
-                workers.emplace_back([&] {
-                    // (Under the game's own threads, so a merge shows as a wait and not as stutter.)
-                    if (options.live) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                    for (;;) {
-                        const auto turn = nextJob.fetch_add(1);
-                        if (turn >= jobs.size() || stopJobs) return;
-                        const auto mine = startOrder[turn];
-                        run(jobs[mine]);
+            for (std::size_t index = 0; index < wantedWorkers; ++index) {
+                // Counted before the thread starts, and taken back if it could not: only the threads
+                // that run are waited for.
+                { std::lock_guard lock(jobsMutex); ++activeWorkers; }
+                try {
+                    workers.emplace_back([&] {
+                        // (Under the game's own threads, so a merge shows as a wait and not as stutter.)
+                        if (options.live) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                        for (;;) {
+                            const auto turn = nextJob.fetch_add(1);
+                            if (turn >= jobs.size() || stopJobs) break;
+                            const auto mine = startOrder[turn];
+                            run(jobs[mine]);
+                            {
+                                std::lock_guard lock(jobsMutex);
+                                jobs[mine].done = true;
+                            }
+                            jobDone.notify_all();
+                        }
+                        // Wake the waiter on the way out so it can see every worker has stopped, rather
+                        // than block forever on a job a worker claimed and then skipped.
                         {
                             std::lock_guard lock(jobsMutex);
-                            jobs[mine].done = true;
+                            --activeWorkers;
                         }
                         jobDone.notify_all();
-                    }
-                });
+                    });
+                } catch (...) {
+                    std::lock_guard lock(jobsMutex);
+                    --activeWorkers;
+                    throw;
+                }
+            }
         } catch (const std::system_error&) {} // fewer threads, or none: this one does the rest
         // Once a superbundle's bytes are placed, writing its TOC waits on nothing else. The ones
         // placed while the next was still being merged are written together, on several
@@ -631,7 +654,10 @@ MergeReport merge_mods(const Catalog& supplied, const MergeObserver& observe, co
                 run(job);
             } else {
                 std::unique_lock lock(jobsMutex);
-                jobDone.wait(lock, [&] { return job.done; });
+                jobDone.wait(lock, [&] { return job.done || activeWorkers == 0; });
+                if (!job.done)
+                    throw std::runtime_error("mod merge stalled: every worker stopped before finishing " +
+                                             fs::path(relative).string());
             }
             if (job.failure) std::rethrow_exception(job.failure);
             // What it wrote goes into the patch's archives now, and what points at it follows
