@@ -5,6 +5,7 @@
 #include "Engine/Game/Build/20260929/skater_state.h"
 #include "Extension/Multiplayer/Remote/native_pose_layout.h"
 #include "Extension/Multiplayer/Remote/native_skater.h"
+#include "Extension/Skater/pose_offset.h"
 #include <Windows.h>
 #include <algorithm>
 #include <atomic>
@@ -14,7 +15,7 @@
 #include <map>
 #include <mutex>
 
-// The pose paths of Animation Studio (PR 297, anim_studio.cpp: on_animation, on_render,
+// The pose paths first written for Animation Studio (PR 297: on_animation, on_render,
 // on_board_render, on_send), for clips plugins play; see the header.
 namespace dingosdk::skater_animation {
 namespace {
@@ -47,10 +48,7 @@ template <class T> std::optional<T> read(std::uintptr_t address) noexcept {
     if (!peek(address, &value, sizeof(T))) return std::nullopt;
     return value;
 }
-struct alignas(16) NativeBone {
-    std::array<float, 4> scale, rotation, position;
-};
-static_assert(sizeof(NativeBone) == 0x30);
+using NativeBone = pose_replay::NativeBone;
 
 double now_seconds() noexcept {
     static const double frequency = [] {
@@ -64,8 +62,6 @@ double now_seconds() noexcept {
 }
 
 // ---- transforms ------------------------------------------------------------------------------------
-// The smallest scale a posed joint is given: as small as hiding the skater makes its placement joint.
-constexpr float smallest_scale = 0.001f;
 // One transform after another (parent, then child in the parent's frame); uniform scale.
 Joint compose(const Joint& parent, const Joint& child) noexcept {
     const float k = (parent.scale[0] + parent.scale[1] + parent.scale[2]) / 3.0f;
@@ -118,7 +114,7 @@ const std::array<bool, skeleton_joints>& body_joints() {
     return mask;
 }
 
-// ---- a clip on the floor (Play::floor; PR 297's anim_studio.cpp) ------------------------------------------
+// ---- a clip on the floor (Play::floor; from Animation Studio, PR 297) -------------------------------------
 // The board under the feet, as when riding. The game's clips leave the board where the animators had it,
 // and the game's foot placement puts the feet on it: before the pop and after the landing their feet
 // sink into the board or float over it by up to 6 cm. Riding, the feet (joints 343 and 10) are 0.104 m
@@ -269,6 +265,9 @@ struct Plan {
     std::uint64_t record_serial{};
     std::optional<arm_reach::Goal> reach;
     double reach_until{}, joints_until{}; // now_seconds() until which the reach holds, and the joints are read
+    double local_pose_until{};            // ...and the whole pose is (local_pose())
+    std::optional<BoardMount> board_mount; // board_mount(), until board_mount_until
+    double board_mount_until{};
     Shown reach_shown{};
     std::optional<carry::Goal> carry;       // carry(), until carry_until
     double carry_until{};
@@ -279,6 +278,13 @@ struct Plan {
     float offsets_weight{1};
     double offsets_until{};
     Shown offsets_shown{};
+    bool offsets_still{};                   // the game's animation held under the pose
+    // A pose for the other players alone, kept beside the one above: a first-person plugin draws its
+    // own arms on its own screen and sends the others a whole third-person body. While it is live,
+    // the pose above is drawn here and not sent.
+    std::vector<PoseOffset> others_offsets; // pose(.., Shown::others), until others_until
+    float others_weight{1};
+    double others_until{};
 };
 // The game menu's character room (PR 297's studio room): the spot of the menu's skater, how far from
 // it a rig counts as in the room, and the room's floor (measured 2026-10-10 on Stadium 1 and San
@@ -297,6 +303,7 @@ bool room_facing_valid{};
 std::atomic<double> preview_until{};
 struct PreviewSample {
     Joint place;
+    std::uintptr_t entity{};
     double at{-1e9};
     std::uint64_t sequence{};
 };
@@ -305,6 +312,13 @@ std::array<PreviewSample, 2> preview_samples;
 // The joints asked for as last evaluated (joint()), for the client thread.
 std::mutex joints_mutex;
 std::vector<std::pair<std::uint16_t, Joint>> joints_now;
+// The whole pose as the game animated it (local_pose()), and when it was read.
+std::vector<Joint> local_pose_now;
+double local_pose_at{-1e9};
+// The whole pose as it was last handed to the renderer (drawn_pose()), read while it is asked for.
+std::atomic<double> drawn_pose_until{};
+std::vector<Joint> drawn_pose_now;
+double drawn_pose_at{-1e9};
 // The client thread's: each joint asked for and when it was last.
 std::vector<std::pair<std::uint16_t, double>> joints_asked;
 std::mutex plan_mutex;
@@ -330,6 +344,10 @@ struct Live {
     std::vector<NativeBone> bones;
     std::vector<Joint> pose, custom, scratch;
     std::vector<Joint> sent; // the pose the others are sent, when it is not the one drawn (Shown)
+    // A pose that asked for the body held still: the pose the game had when it first asked, and when
+    // it was last used (taken again after half a second without).
+    std::vector<Joint> still;
+    double still_at{-1};
     float carry_push{};      // how much a foot is down pushing, eased (carry's push_straightens)
     // In the room: the placement written for the last render, and the game's own one before it.
     Joint room_written, game_placement;
@@ -371,8 +389,16 @@ void observe_preview(std::uintptr_t animation_interface, bool skater) {
     // The same measured room bounds used by hide_in_room; gameplay rigs are excluded.
     for (std::size_t i = 0; i < 3; ++i)
         if (!(std::abs(place.position[i] - room_spot[i]) < room_reach[i])) return;
+    std::uintptr_t entity{};
+    if (!skater) {
+        try {
+            entity = multiplayer::read_native_board_render_owner(peek, live().base.load(std::memory_order_acquire),
+                animation_interface - addr::native_skater::render_animation_interface_offset);
+        } catch (...) {} // Pose observation remains available when material ownership cannot be proved.
+    }
     std::lock_guard lock(preview_mutex);
     auto& sample = preview_samples[skater ? 1 : 0];
+    sample.entity = entity;
     sample.place = place;
     sample.at = now;
     ++sample.sequence;
@@ -383,6 +409,13 @@ struct Pending {
     std::uintptr_t buffer{};
     std::uint32_t first{}, last{};
     std::vector<NativeBone> bones; // [first, last)
+    // Instead of bones: an offset-only pose, put on [first, last) as the body physics left it when drawn.
+    std::vector<pose_offset::Delta> deltas;
+    std::vector<PoseOffset> replay; // place/kept-child requests resolved on the current render pose
+    float replay_weight{};
+    std::vector<std::pair<std::uint16_t, pose_offset::Written>> written; // the render thread's, a joint each
+    std::uintptr_t written_buffer{};
+    std::uintptr_t written_interface{}, written_component{};
     double at{};
     // What the buffer held where the pose was written for the render, put back once the renderer has
     // copied the pose (on_drawn). The game does not set every part of every joint again before the next
@@ -396,6 +429,12 @@ struct Pending {
     std::vector<NativeBone> game; // [game_first, game_first + size)
     std::uint32_t game_first{};
     std::uintptr_t game_buffer{}, game_interface{};
+    void clear_pose() {
+        bones.clear();
+        deltas.clear();
+        replay.clear();
+        written.clear();
+    }
 };
 Pending& pending() {
     static auto* p = new Pending;
@@ -407,6 +446,7 @@ struct PendingBoard {
     Joint mount;
     float weight{};
     double at{};
+    std::vector<BoardMount::Bone> bones; // a plugin's own places for bones under the mount (board_mount)
 };
 PendingBoard& pending_board() {
     static auto* p = new PendingBoard;
@@ -594,14 +634,24 @@ void on_animation(std::uintptr_t component) noexcept {
         const bool busy = record_running.load(std::memory_order_acquire) || wants_record;
         const double now = now_seconds();
         const bool reaching = snap->reach && now < snap->reach_until;
-        const bool joints_wanted = now < snap->joints_until && !snap->joints_read.empty();
+        const bool joints_wanted = (now < snap->joints_until && !snap->joints_read.empty()) || now < snap->local_pose_until;
+        const bool joints_asked_for = now < snap->joints_until && !snap->joints_read.empty();
         const bool posing = !snap->offsets.empty() && now < snap->offsets_until;
+        const bool posing_others = !snap->others_offsets.empty() && now < snap->others_until;
+        // (With a pose of their own for the others, the pose for everyone is this screen's alone.)
+        const Shown offsets_shown = posing_others && snap->offsets_shown == Shown::everyone ? Shown::me : snap->offsets_shown;
         const bool carrying = snap->carry && now < snap->carry_until;
         const bool in_room = room_shown.load(std::memory_order_acquire);
-        if (!busy && !reaching && !carrying && !joints_wanted && !posing && !in_room &&
+        const bool mounting = snap->board_mount && now < snap->board_mount_until;
+        // (The room's placement the last render left in the pose is taken back out by the updates after the
+        // room, for as long as its own skater is given back: without it the body physics read the skater as
+        // standing in the room, far under the map, and he fell from there when the room was left.)
+        const bool after_room = now < room_restore_until.load(std::memory_order_acquire);
+        if (!busy && !reaching && !carrying && !joints_wanted && !posing && !posing_others && !in_room && !mounting && !l.room_written_valid &&
+            !after_room &&
             (!snap->allowed || (!snap->play && snap->replacements.empty()))) {
             std::lock_guard lock(pending().mutex);
-            pending().bones.clear();
+            pending().clear_pose();
             SetLastError(error);
             return;
         }
@@ -624,8 +674,32 @@ void on_animation(std::uintptr_t component) noexcept {
         // leaves joint 1 alone, and the body physics reads the buffer next: it took the skater for 269 m
         // below where he is and bailed him every 3.5 s. The game's own placement goes back first.
         const auto read_placement = joint_of(l.bones[placement_joint]);
-        if (l.room_written_valid && read_placement.scale == l.room_written.scale && read_placement.rotation == l.room_written.rotation &&
-            read_placement.position == l.room_written.position) {
+        bool rooms = l.room_written_valid && read_placement.scale == l.room_written.scale && read_placement.rotation == l.room_written.rotation &&
+                     read_placement.position == l.room_written.position;
+        // A placement that stands in the room is the room's, the one last recorded or not. The pose stays in
+        // the buffer after a render in the room, and a render that wrote an update's pose after the next
+        // update had read the buffer left one this update never recorded: it was taken for the game's own
+        // and put back as such from then on, so the body physics had the skater in the room for good, 269 m
+        // under where he stood, falling, and the game set him up again every 3 s until the room was left
+        // (the game's log of 2026-11-17: 64 teleports to the same spot, 3.17 s apart). The game never has a
+        // skater of its own there (the menu's is another skeleton).
+        if (!rooms && (l.room_written_valid || after_room)) {
+            const auto stands = compose(joint_of(l.bones[0]), read_placement).position;
+            rooms = std::abs(stands[0] - room_spot[0]) < 0.5f && std::abs(stands[2] - room_spot[2]) < 0.5f && stands[1] > room_floor - 5 &&
+                    stands[1] < room_floor + 30;
+            if (rooms) {
+                static std::atomic<std::uint64_t> seen{};
+                static std::atomic<double> said{-1e9};
+                const auto count = seen.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (const double told = now_seconds(); told - said.load(std::memory_order_acquire) >= 10) {
+                    said.store(told, std::memory_order_release);
+                    logging::log(Level::info, Channel::skater,
+                                 "Character room: the pose came back with a room placement that was not the last one recorded ({} so far); the game's own was put back.",
+                                 count);
+                }
+            }
+        }
+        if (rooms) {
             if (l.game_placement_valid) {
                 auto& b = l.bones[placement_joint];
                 std::memcpy(b.scale.data(), l.game_placement.scale.data(), 12);
@@ -633,13 +707,18 @@ void on_animation(std::uintptr_t component) noexcept {
                 std::memcpy(b.position.data(), l.game_placement.position.data(), 12);
                 (void)poke(layout.buffer + placement_joint * sizeof(NativeBone), &b, sizeof(NativeBone));
             }
-        } else {
+        } else if (finite(read_placement)) {
             l.game_placement = read_placement;
             l.game_placement_valid = true;
         }
         if (!room_shown.load(std::memory_order_acquire)) l.room_written_valid = false;
         l.pose.resize(layout.count);
         for (std::size_t i = 0; i < layout.count; ++i) l.pose[i] = joint_of(l.bones[i]);
+        if (now < snap->local_pose_until) {
+            std::lock_guard lock(joints_mutex);
+            local_pose_now = l.pose;
+            local_pose_at = now;
+        }
         if (snap->play) {
             auto& pr = probe();
             std::lock_guard probe_lock(pr.mutex);
@@ -692,7 +771,7 @@ void on_animation(std::uintptr_t component) noexcept {
             }
         } else if (snap->allowed && !snap->replacements.empty() && air) {
             // A game trick with a replacement: the clip plays on the body from the takeoff, blended in
-            // and out, its air stretched to this one's (anim_studio.cpp's play in game).
+            // and out, its air stretched to this one's.
             if (*air) {
                 if (!l.game_air) {
                     l.game_air = true;
@@ -748,6 +827,16 @@ void on_animation(std::uintptr_t component) noexcept {
         }
 
         std::size_t first = 0, last = 0; // [first, last) of l.pose written
+        // A pose over a body held still: every joint but the skater's placement as the game had it
+        // when the pose first asked, so that none of the game's idle shows under it. The whole body
+        // is then written, as a clip's is.
+        if (posing && snap->offsets_still && !in_room) {
+            if (l.still.size() != layout.count || at - l.still_at > 0.5) l.still = l.pose;
+            l.still_at = at;
+            for (std::size_t i = 2; i < layout.count; ++i) l.pose[i] = l.still[i];
+            first = 2;
+            last = layout.count;
+        }
         Joint board_target;
         float board_weight = 0;
         if (clip && t >= 0 && weight > 0) {
@@ -792,24 +881,12 @@ void on_animation(std::uintptr_t component) noexcept {
         // carried; then an arm reaching. Each goes into the pose drawn, the pose sent, or both (Shown), and
         // its joints join what is written (a joint's children too, when they are kept where they were).
         const auto pose_joints = [&](std::vector<Joint>& pose, std::size_t& first, std::size_t& last) {
-            const float w = std::clamp(snap->offsets_weight, 0.0f, 1.0f);
-            thread_local std::vector<pose_place::Kept> kept;
-            for (const auto& o : snap->offsets) {
-                if (o.joint < 2 || o.joint >= layout.count) continue;
-                if (o.keep_children) pose_place::keep(pose, o.joint, kept);
-                auto& j = pose[o.joint];
-                j.rotation = normalised(multiply(j.rotation, slerp(Quat{0, 0, 0, 1}, o.rotation, w)));
-                // Never quite 0: a joint at scale 0 has no inverse. This small, it is as good as gone.
-                const float s = std::max(1.0f + (o.scale - 1.0f) * w, smallest_scale);
-                for (auto& k : j.scale) k *= s;
-                for (std::size_t a = 0; a < 3; ++a) j.position[a] += o.offset[a] * w;
-                if (o.place) pose_place::apply(pose, o.joint, *o.place, w);
-                if (o.keep_children) {
-                    pose_place::put_back(pose, o.joint, kept);
-                    for (const auto& k : kept) widen(first, last, k.joint, k.joint + 1u);
-                }
-                widen(first, last, o.joint, o.joint + 1u);
-            }
+            const auto changed = pose_replay::apply(pose, snap->offsets, snap->offsets_weight);
+            if (changed.last > changed.first) widen(first, last, changed.first, changed.last);
+        };
+        const auto pose_others = [&](std::vector<Joint>& pose, std::size_t& first, std::size_t& last) {
+            const auto changed = pose_replay::apply(pose, snap->others_offsets, snap->others_weight);
+            if (changed.last > changed.first) widen(first, last, changed.first, changed.last);
         };
         if (carrying && snap->carry_push) {
             // Pushing on the board: the knees mostly straighten while the foot is down (eased, from the
@@ -831,11 +908,16 @@ void on_animation(std::uintptr_t component) noexcept {
                 widen(first, last, arm_reach::first_written(goal.hand), arm_reach::last_written(goal.hand) + 1u);
         };
         const auto for_everyone = [](bool on, Shown shown) { return on && shown == Shown::everyone; };
-        if (for_everyone(posing, snap->offsets_shown)) pose_joints(l.pose, first, last);
+        // With no other layer to bake, keep the requests until drawing. Physics changes both the
+        // joints and their placement after animation; cached local bones lose those changes and a
+        // world goal moves with the newer placement. Other layers retain their existing baked path.
+        const bool at_draw = posing && offsets_shown != Shown::others && last <= first && !in_room &&
+                              !(carrying && snap->carry_shown != Shown::others) && !(reaching && snap->reach_shown != Shown::others);
+        if (for_everyone(posing, offsets_shown)) pose_joints(l.pose, first, last);
         if (for_everyone(carrying, snap->carry_shown)) carry_item(l.pose, first, last);
         if (for_everyone(reaching, snap->reach_shown)) reach_arm(l.pose, first, last);
         // What only the others see goes on a copy that is sent; what only you see, on the pose drawn.
-        const bool split = (posing && snap->offsets_shown != Shown::everyone) || (carrying && snap->carry_shown != Shown::everyone) ||
+        const bool split = (posing && offsets_shown != Shown::everyone) || posing_others || (carrying && snap->carry_shown != Shown::everyone) ||
                            (reaching && snap->reach_shown != Shown::everyone);
         std::size_t sent_from = first, sent_to = last;
         if (split) {
@@ -846,12 +928,13 @@ void on_animation(std::uintptr_t component) noexcept {
                 else step(l.pose, first, last);
             };
             for (const auto who : {Shown::others, Shown::me}) {
-                apply(who, posing, snap->offsets_shown, pose_joints);
+                apply(who, posing, offsets_shown, pose_joints);
+                apply(who, posing_others, Shown::others, pose_others);
                 apply(who, carrying, snap->carry_shown, carry_item);
                 apply(who, reaching, snap->reach_shown, reach_arm);
             }
         }
-        if (joints_wanted) {
+        if (joints_asked_for) {
             const std::span<const Joint> pose(l.pose.data(), l.pose.size());
             thread_local std::vector<std::pair<std::uint16_t, Joint>> placed;
             placed.clear();
@@ -866,7 +949,25 @@ void on_animation(std::uintptr_t component) noexcept {
             if (last > first) first = std::min<std::size_t>(first, placement_joint);
             else first = placement_joint, last = placement_joint + 1u;
         }
-        if (last > first) {
+        if (at_draw && last > first) {
+            thread_local std::vector<pose_offset::Delta> deltas;
+            deltas.clear();
+            const bool only_deltas = std::all_of(snap->offsets.begin(), snap->offsets.end(), [](const PoseOffset& o) { return !o.place && !o.keep_children && !o.scale_to; });
+            if (only_deltas)
+                for (const auto& o : snap->offsets)
+                    if (o.joint >= 2 && o.joint < layout.count) pose_offset::add(deltas, o.joint, o.rotation, o.scale, o.offset, snap->offsets_weight);
+            auto& p = pending();
+            std::lock_guard lock(p.mutex);
+            p.buffer = layout.buffer;
+            p.first = static_cast<std::uint32_t>(first);
+            p.last = static_cast<std::uint32_t>(last);
+            p.bones.clear();
+            p.deltas = deltas;
+            if (only_deltas) p.replay.clear();
+            else p.replay = snap->offsets;
+            p.replay_weight = snap->offsets_weight;
+            p.at = at;
+        } else if (last > first) {
             for (std::size_t i = first; i < last; ++i)
                 if (!finite(l.pose[i])) throw std::runtime_error("a clip made a broken pose; nothing was written");
             for (std::size_t i = first; i < last; ++i) {
@@ -889,6 +990,8 @@ void on_animation(std::uintptr_t component) noexcept {
                 p.first = static_cast<std::uint32_t>(first);
                 p.last = static_cast<std::uint32_t>(last);
                 p.bones.assign(l.bones.begin() + static_cast<std::ptrdiff_t>(first), l.bones.begin() + static_cast<std::ptrdiff_t>(last));
+                p.deltas.clear();
+                p.replay.clear();
                 p.at = at;
             }
             if (clip) {
@@ -918,7 +1021,7 @@ void on_animation(std::uintptr_t component) noexcept {
         } else {
             auto& p = pending();
             std::lock_guard lock(p.mutex);
-            p.bones.clear();
+            p.clear_pose();
         }
         // What the others are sent: the pose drawn, or its own copy (Shown). Other players are never
         // sent the room: from joint 2 on only.
@@ -936,11 +1039,21 @@ void on_animation(std::uintptr_t component) noexcept {
             sp.joints.assign(sent.begin() + static_cast<std::ptrdiff_t>(sent_first), sent.begin() + static_cast<std::ptrdiff_t>(std::max(sent_to, sent_first)));
             sp.at = at;
         }
+        // A plugin's own place for the board, when no clip has one: in the world, or under the skater's
+        // placement as it is this update (in the room, the room's).
+        bool mounted = false;
+        if (mounting && board_weight <= 0 && l.board_ok) {
+            board_target = snap->board_mount->with_skater ? compose(world(l.pose, placement_joint), snap->board_mount->place) : snap->board_mount->place;
+            board_weight = std::clamp(snap->board_mount->weight, 0.0f, 1.0f);
+            mounted = true;
+        }
         auto& pb = pending_board();
         std::lock_guard lock(pb.mutex);
         pb.weight = board_weight > 0 && finite(board_target) ? board_weight : 0;
         pb.mount = board_target;
         pb.at = at;
+        if (mounted) pb.bones = snap->board_mount->bones;
+        else pb.bones.clear();
     } catch (const std::exception& e) {
         if (l.failures++ % 600 == 0) logging::log(Level::warning, Channel::skater, "Plugin animation: {}", e.what());
     } catch (...) {
@@ -1007,6 +1120,16 @@ void hide_in_room(std::uintptr_t animation_interface, bool skater) noexcept {
             auto& pr = probe();
             std::lock_guard probe_lock(pr.mutex);
             ++pr.hidden;
+            // Said now and then: a skater hidden again and again is one something else keeps showing, and
+            // the local skater's own must never be the one hidden.
+            static std::atomic<double> said{-1e9};
+            if (const double now = now_seconds(); now - said.load(std::memory_order_acquire) >= 10) {
+                said.store(now, std::memory_order_release);
+                const auto component = l.component.load(std::memory_order_acquire);
+                const auto own = component ? read<std::uintptr_t>(component + 0xa0) : std::optional<std::uintptr_t>{};
+                logging::log(Level::info, Channel::skater, "Character room: a skater standing in the room was hidden ({} hidden so far; it is {}the local skater's).",
+                             pr.hidden, own && *own == holder ? "" : "not ");
+            }
         }
         const std::array<float, 3> s3{scale, scale, scale};
         (void)poke(layout.buffer + sizeof(NativeBone), s3.data(), sizeof(s3));
@@ -1018,6 +1141,15 @@ void hide_in_room(std::uintptr_t animation_interface, bool skater) noexcept {
         const std::array<float, 3> s3{scale, scale, scale};
         (void)poke(layout.buffer + i * sizeof(NativeBone), s3.data(), sizeof(s3));
     }
+}
+
+// A pose that was made and did not reach the picture is said (at most once in ten seconds): a plugin
+// that poses the skater otherwise sees nothing, and nothing says why.
+void say_not_drawn(const char* why, std::atomic<double>& last) noexcept {
+    const double now = now_seconds();
+    if (now - last.load(std::memory_order_acquire) < 10) return;
+    last.store(now, std::memory_order_release);
+    logging::log(Level::warning, Channel::skater, "Plugin animation: a pose was not drawn: {}.", why);
 }
 
 // The local skater's pose handed to the renderer: the clip's pose goes in now, over whatever the
@@ -1038,23 +1170,76 @@ void on_render(std::uintptr_t animation_interface) noexcept {
         auto& p = pending();
         std::lock_guard lock(p.mutex);
         p.game.clear(); // only ever what this render wrote over
+        // The pose as the renderer is handed it, for a plugin that asks (drawn_pose): read before anything
+        // here goes on it. A joint still holding what the last render put on it (the game did not set it
+        // again) is given as it was before that.
+        if (const double asked = now_seconds(); asked < drawn_pose_until.load(std::memory_order_acquire)) {
+            const auto shown = multiplayer::read_native_pose_layout(peek, l.base.load(std::memory_order_acquire), *holder, 512);
+            thread_local std::vector<NativeBone> bones;
+            thread_local std::vector<Joint> pose;
+            bones.resize(shown.count);
+            if (shown.buffer && shown.count == skeleton_joints && peek(shown.buffer, bones.data(), bones.size() * sizeof(NativeBone))) {
+                pose.resize(bones.size());
+                for (std::size_t i = 0; i < bones.size(); ++i) pose[i] = joint_of(bones[i]);
+                if (p.written_buffer == shown.buffer)
+                    for (const auto& [joint, written] : p.written)
+                        if (joint < pose.size()) pose[joint] = pose_offset::before_delta(pose[joint], written);
+                std::lock_guard pose_lock(joints_mutex);
+                drawn_pose_now = pose;
+                drawn_pose_at = asked;
+            }
+        }
         const auto count = [](int Probe::*n) {
             auto& pr = probe();
             std::lock_guard probe_lock(pr.mutex);
             ++(pr.*n);
         };
-        if (p.bones.empty() || now_seconds() - p.at > 0.1) {
-            if (!p.bones.empty()) count(&Probe::stale);
+        if ((p.bones.empty() && p.deltas.empty() && p.replay.empty()) || now_seconds() - p.at > 0.1) {
+            if (!p.bones.empty() || !p.deltas.empty() || !p.replay.empty()) {
+                count(&Probe::stale);
+                // (One left behind by a pose that ended long ago is nobody's now.)
+                static std::atomic<double> said{-1e9};
+                if (now_seconds() - p.at < 5) say_not_drawn("the skater's animation has not been worked out since it was made", said);
+            }
             SetLastError(error);
             return;
         }
         const auto layout = multiplayer::read_native_pose_layout(peek, l.base.load(std::memory_order_acquire), *holder, 512);
         if (layout.buffer != p.buffer || layout.count != skeleton_joints || p.last > layout.count || p.first >= p.last) {
             count(&Probe::moved);
+            static std::atomic<double> said{-1e9};
+            say_not_drawn("the pose the renderer was handed is not the one it was made for", said);
             SetLastError(error);
             return;
         }
         count(&Probe::drawn);
+        if (p.written_buffer != layout.buffer || p.written_interface != animation_interface || p.written_component != component)
+            p.written.clear();
+        p.written_buffer = layout.buffer;
+        p.written_interface = animation_interface;
+        p.written_component = component;
+        if (!p.replay.empty()) {
+            // Reference joints can be outside the written interval. Resolve on the complete current
+            // skeleton, then publish only the affected range with its unrequested native lanes intact.
+            thread_local std::vector<NativeBone> drawn;
+            thread_local pose_replay::Written candidate;
+            drawn.resize(layout.count);
+            if (!peek(layout.buffer, drawn.data(), drawn.size() * sizeof(NativeBone))) {
+                SetLastError(error);
+                return;
+            }
+            pose_replay::Range range;
+            candidate = p.written;
+            if (pose_replay::draw(drawn, p.replay, p.replay_weight, candidate, p.game, range) &&
+                poke(layout.buffer + range.first * sizeof(NativeBone), drawn.data() + range.first, p.game.size() * sizeof(NativeBone))) {
+                p.written.swap(candidate);
+                p.game_first = range.first;
+                p.game_buffer = layout.buffer;
+                p.game_interface = animation_interface;
+            } else p.game.clear();
+            SetLastError(error);
+            return;
+        }
         thread_local std::vector<NativeBone> current;
         current.resize(p.last - p.first);
         if (!peek(layout.buffer + p.first * sizeof(NativeBone), current.data(), current.size() * sizeof(NativeBone))) {
@@ -1062,15 +1247,38 @@ void on_render(std::uintptr_t animation_interface) noexcept {
             return;
         }
         p.game = current;
-        for (std::size_t i = 0; i < current.size(); ++i) {
-            std::memcpy(current[i].scale.data(), p.bones[i].scale.data(), 12);
-            current[i].rotation = p.bones[i].rotation;
-            std::memcpy(current[i].position.data(), p.bones[i].position.data(), 12);
+        if (!p.deltas.empty()) {
+            for (const auto& d : p.deltas) {
+                if (d.joint < p.first || d.joint >= p.last) continue;
+                auto& b = current[d.joint - p.first];
+                auto was = std::find_if(p.written.begin(), p.written.end(), [&](const auto& w) { return w.first == d.joint; });
+                const auto before = pose_offset::before_delta(joint_of(b), was != p.written.end() ? std::optional(was->second) : std::nullopt);
+                const auto after = pose_offset::apply(before, d);
+                // As a broken clip writes nothing: a joint the renderer cannot draw is left as the game set it.
+                if (!anim_studio::finite(after)) continue;
+                std::memcpy(b.scale.data(), after.scale.data(), 12);
+                b.rotation = after.rotation;
+                std::memcpy(b.position.data(), after.position.data(), 12);
+                if (was == p.written.end()) was = p.written.insert(p.written.end(), {d.joint, {}});
+                was->second = {before, joint_of(b)};
+            }
+        } else {
+            for (std::size_t i = 0; i < current.size(); ++i) {
+                std::memcpy(current[i].scale.data(), p.bones[i].scale.data(), 12);
+                current[i].rotation = p.bones[i].rotation;
+                std::memcpy(current[i].position.data(), p.bones[i].position.data(), 12);
+            }
         }
         if (poke(layout.buffer + p.first * sizeof(NativeBone), current.data(), current.size() * sizeof(NativeBone))) {
             p.game_first = p.first;
             p.game_buffer = layout.buffer;
             p.game_interface = animation_interface;
+            // In the room the pose is left in the buffer once it is drawn, as it was before a drawn pose was
+            // taken back off (on_drawn). The game goes on to this buffer after the renderer has copied it to
+            // decide whether the skater is in the picture at all: with his placement given back, he stood a
+            // kilometre from the camera again, and the room showed his board and no skater. The animation
+            // update puts the game's own placement back before the body physics reads it (room_written).
+            if (room_shown.load(std::memory_order_acquire) && p.first <= placement_joint && p.deltas.empty()) p.game.clear();
         } else {
             p.game.clear();
         }
@@ -1085,16 +1293,25 @@ void on_drawn(std::uintptr_t animation_interface) noexcept {
     try {
         auto& p = pending();
         std::lock_guard lock(p.mutex);
-        if (!p.game.empty() && animation_interface == p.game_interface)
-            (void)poke(p.game_buffer + p.game_first * sizeof(NativeBone), p.game.data(), p.game.size() * sizeof(NativeBone));
+        if (!p.game.empty() && animation_interface == p.game_interface &&
+            poke(p.game_buffer + p.game_first * sizeof(NativeBone), p.game.data(), p.game.size() * sizeof(NativeBone)))
+            p.written.clear(); // A completed restore makes a later matching native value genuine, not an old overlay.
         p.game.clear();
     } catch (...) {
     }
     SetLastError(error);
 }
 
+// The board as the game had it before the mount of the render that has just run on this thread went on
+// (take_board_before_mount).
+struct BoardBefore {
+    std::uintptr_t animation_interface{};
+    std::array<NativeBone, board_bones> bones{};
+};
+thread_local BoardBefore board_before;
+
 // The board's pose, just before it goes to the renderer: the whole rig moved so its mount lands where
-// the clip has it (anim_studio.cpp's on_board_render).
+// the clip has it.
 void on_board_render(std::uintptr_t animation_interface, std::uintptr_t /*render_data*/) noexcept {
     auto& l = live();
     const auto error = GetLastError();
@@ -1108,12 +1325,15 @@ void on_board_render(std::uintptr_t animation_interface, std::uintptr_t /*render
         }
         Joint target;
         float weight{};
+        thread_local std::vector<BoardMount::Bone> placed; // the render thread's, kept between frames
+        placed.clear();
         {
             auto& pb = pending_board();
             std::lock_guard lock(pb.mutex);
             if (pb.weight > 0 && now_seconds() - pb.at < 0.1) {
                 target = pb.mount;
                 weight = pb.weight;
+                placed = pb.bones;
             }
         }
         // The trucks and wheels (every bone under the deck's mount) as they were when a clip took the
@@ -1121,11 +1341,24 @@ void on_board_render(std::uintptr_t animation_interface, std::uintptr_t /*render
         // flips somewhere else, and they shook. Held, they ride the deck. The render thread's own.
         static std::array<NativeBone, board_bones> held{};
         static bool holding = false;
-        if (weight <= 0) holding = false;
+        // What the last render left in the board's pose, and the game's own board under it: a pose that comes
+        // by again still holding it (the game did not set the board again) is the game's as it was then, not a
+        // board of the game's to mount from or to give a plugin as the game's.
+        static std::array<NativeBone, board_bones> written{}, under{};
+        static bool wrote = false;
+        board_before.animation_interface = 0;
+        if (weight <= 0) holding = wrote = false;
         if (weight > 0) {
             const auto layout = multiplayer::read_native_pose_layout(peek, l.base.load(std::memory_order_acquire), bh, 64);
             std::array<NativeBone, board_bones> b{};
             if (layout.buffer && layout.count == board_bones && peek(layout.buffer, b.data(), sizeof(b))) {
+                if (wrote && std::memcmp(&b[1], &written[1], sizeof(NativeBone) * (board_bones - 1)) == 0) b = under;
+                else under = b;
+                // The board a plugin reads (reskate.board.bones) is the game's: a plugin that works its mount
+                // out from the game's board (a trick's edit on top of it) was handed its own board of the frame
+                // before, and the edit went on top of itself each tick (reported 2026-11-17: the wrong tricks).
+                board_before.animation_interface = animation_interface;
+                board_before.bones = under;
                 if (!holding) {
                     held = b;
                     holding = true;
@@ -1133,7 +1366,16 @@ void on_board_render(std::uintptr_t animation_interface, std::uintptr_t /*render
                 // The deck's mount too: placed from a mount the physics had moved, the deck and the
                 // trucks under it came apart.
                 for (std::uint32_t i = board_mount; i < board_bones; ++i) b[i] = held[i];
-                (void)poke(layout.buffer + board_mount * sizeof(NativeBone), &held[board_mount], (board_bones - board_mount) * sizeof(NativeBone));
+                // A plugin's own places for bones under the mount (the trucks set at rest on the deck, a truck
+                // turned by a key): held as taken, a truck stood however the game's board physics had it at
+                // that moment, and a board taken while its trucks were turned kept them hanging off the deck.
+                for (const auto& bone : placed) {
+                    if (bone.bone <= board_mount || bone.bone >= board_bones) continue;
+                    auto& place = b[bone.bone];
+                    if (bone.rotation) place.rotation = *bone.rotation;
+                    if (bone.position) std::memcpy(place.position.data(), bone.position->data(), 12);
+                }
+                (void)poke(layout.buffer + board_mount * sizeof(NativeBone), &b[board_mount], (board_bones - board_mount) * sizeof(NativeBone));
                 const auto now_mount = compose(board_parent(b), joint_of(b[board_mount]));
                 Joint want = target;
                 want.rotation = slerp(now_mount.rotation, target.rotation, weight);
@@ -1148,6 +1390,8 @@ void on_board_render(std::uintptr_t animation_interface, std::uintptr_t /*render
                     std::memcpy(r.position.data(), root_local.position.data(), 12);
                     (void)poke(layout.buffer + sizeof(NativeBone), &r, sizeof(NativeBone));
                 }
+                written = b;
+                wrote = true;
             }
         }
     } catch (...) {
@@ -1163,6 +1407,7 @@ std::uint64_t serial{};
 void watch_room(bool on) noexcept { room_watch.store(on, std::memory_order_release); }
 bool room_skater_seen() noexcept { return now_seconds() - room_seen_at.load(std::memory_order_acquire) < 0.5; }
 bool shown_in_room() noexcept { return room_shown.load(std::memory_order_acquire); }
+std::array<float, 3> room_floor_spot() noexcept { return {room_spot[0], room_floor, room_spot[2]}; }
 void show_in_room(bool on) noexcept {
     if (room_shown.exchange(on, std::memory_order_acq_rel) && !on) room_restore_until.store(now_seconds() + 3, std::memory_order_release);
 }
@@ -1209,10 +1454,24 @@ void pause(bool paused) {
 bool playing() noexcept {
     return plan_draft.play.has_value() && finished_serial.load(std::memory_order_acquire) != plan_draft.serial;
 }
-void pose(std::vector<PoseOffset> offsets, float weight, Shown shown) {
+void pose(std::vector<PoseOffset> offsets, float weight, Shown shown, bool still) {
+    // For the others alone: kept beside the pose drawn here, which it leaves as it is.
+    if (shown == Shown::others) {
+        plan_draft.others_offsets = std::move(offsets);
+        plan_draft.others_weight = weight;
+        plan_draft.others_until = plan_draft.others_offsets.empty() ? 0 : now_seconds() + 0.3;
+        publish();
+        return;
+    }
+    // (Let go for everyone: the others' own pose with it.)
+    if (offsets.empty() && shown == Shown::everyone) {
+        plan_draft.others_offsets.clear();
+        plan_draft.others_until = 0;
+    }
     plan_draft.offsets = std::move(offsets);
     plan_draft.offsets_weight = weight;
     plan_draft.offsets_shown = shown;
+    plan_draft.offsets_still = still;
     plan_draft.offsets_until = plan_draft.offsets.empty() ? 0 : now_seconds() + 0.3;
     publish();
 }
@@ -1220,6 +1479,17 @@ void reach(std::optional<arm_reach::Goal> goal, Shown shown) {
     plan_draft.reach = std::move(goal);
     plan_draft.reach_shown = shown;
     plan_draft.reach_until = plan_draft.reach ? now_seconds() + 0.3 : 0;
+    publish();
+}
+bool take_board_before_mount(std::uintptr_t animation_interface, std::array<Joint, 16>& out) noexcept {
+    if (!animation_interface || board_before.animation_interface != animation_interface) return false;
+    board_before.animation_interface = 0;
+    for (std::size_t i = 0; i < out.size(); ++i) out[i] = joint_of(board_before.bones[i]);
+    return true;
+}
+void board_mount(std::optional<BoardMount> mount) {
+    plan_draft.board_mount = std::move(mount);
+    plan_draft.board_mount_until = plan_draft.board_mount ? now_seconds() + 0.3 : 0;
     publish();
 }
 void carry(std::optional<carry::Goal> goal, bool push_straightens, Shown shown) {
@@ -1237,14 +1507,20 @@ std::optional<PreviewPose> preview_pose(bool skater) {
     if (now - sample.at > 0.25) return std::nullopt;
     return PreviewPose{sample.place, now - sample.at, sample.sequence};
 }
+std::uintptr_t preview_board_entity() {
+    const double now = now_seconds();
+    preview_until.store(now + 0.5, std::memory_order_release);
+    std::lock_guard lock(preview_mutex);
+    const auto& sample = preview_samples[0];
+    return now - sample.at <= 0.25 ? sample.entity : 0;
+}
 std::optional<Joint> joint(std::uint16_t index) {
     if (index >= 395) return std::nullopt;
     const double now = now_seconds();
     std::erase_if(joints_asked, [&](const auto& asked) { return now - asked.second > 2.0; });
     const auto asked = std::find_if(joints_asked.begin(), joints_asked.end(), [&](const auto& a) { return a.first == index; });
     if (asked != joints_asked.end()) asked->second = now;
-    else if (joints_asked.size() < 32) joints_asked.emplace_back(index, now);
-    else return std::nullopt;
+    else joints_asked.emplace_back(index, now);      // (any of the 395: there was a limit of 32 until 2026-11-17)
     std::vector<std::uint16_t> read;
     for (const auto& a : joints_asked) read.push_back(a.first);
     std::sort(read.begin(), read.end());
@@ -1257,6 +1533,28 @@ std::optional<Joint> joint(std::uint16_t index) {
     for (const auto& [at, w] : joints_now)
         if (at == index) return w;
     return std::nullopt;
+}
+std::vector<Joint> local_pose() {
+    const double now = now_seconds();
+    if (plan_draft.local_pose_until < now + 1.0) {
+        plan_draft.local_pose_until = now + 2.0;
+        publish();
+    }
+    std::lock_guard lock(joints_mutex);
+    if (now - local_pose_at > 0.5) return {}; // (no skater animating: an old pose is not his now)
+    return local_pose_now;
+}
+std::vector<Joint> drawn_pose() {
+    const double now = now_seconds();
+    // (The renders are listened to while the animation's pose is asked for.)
+    if (plan_draft.local_pose_until < now + 1.0) {
+        plan_draft.local_pose_until = now + 2.0;
+        publish();
+    }
+    drawn_pose_until.store(now + 2.0, std::memory_order_release);
+    std::lock_guard lock(joints_mutex);
+    if (now - drawn_pose_at > 0.5) return {}; // (no skater drawn: an old pose is not his now)
+    return drawn_pose_now;
 }
 std::optional<arm_reach::Placed> hand(arm_reach::Hand side) {
     const auto at = joint(arm_reach::chain(side).back());
@@ -1335,7 +1633,8 @@ void tick(std::uintptr_t base, std::uintptr_t component, bool allowed) {
     const bool wanted = plan_draft.play || !plan_draft.replacements.empty() || recording() ||
                         (plan_draft.reach && now < plan_draft.reach_until) || (plan_draft.carry && now < plan_draft.carry_until) ||
                         now < plan_draft.joints_until || now < preview_until.load(std::memory_order_acquire) ||
-                        (!plan_draft.offsets.empty() && now < plan_draft.offsets_until) || room_watch.load(std::memory_order_acquire) ||
+                        (!plan_draft.offsets.empty() && now < plan_draft.offsets_until) ||
+                        (!plan_draft.others_offsets.empty() && now < plan_draft.others_until) || room_watch.load(std::memory_order_acquire) ||
                         room_shown.load(std::memory_order_acquire) || now < room_restore_until.load(std::memory_order_acquire);
     if (wanted && !hooked && base) {
         std::string detail;

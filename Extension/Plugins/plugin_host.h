@@ -3,7 +3,6 @@
 #include <filesystem>
 #include <map>
 #include <memory>
-#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -45,7 +44,7 @@ public:
     virtual bool builtin_command(std::string_view word) = 0;
     // The game (Services, plugin_vm.h). Where there is none, there is no skater and nothing to hit.
     virtual std::optional<SkaterState> skater() { return std::nullopt; }
-    virtual Teleport teleport(std::string_view /*plugin*/, const Vec3&, float) { return Teleport::unavailable; }
+    virtual Teleport teleport(std::string_view /*plugin*/, const Vec3&, float, std::optional<bool> = std::nullopt) { return Teleport::unavailable; }
     virtual std::optional<Vec3> raycast(const Vec3&, const Vec3&) { return std::nullopt; }
     virtual std::optional<ScoreState> score() { return std::nullopt; }
     virtual void toast(std::string_view /*plugin*/, LogLevel, std::string_view) {}
@@ -73,6 +72,8 @@ public:
     // net.http, made off the client thread: false when it cannot start; answers come back later.
     virtual bool http_request(HttpRequest) { return false; }
     virtual std::vector<HttpResponse> take_http_responses() { return {}; }
+    virtual std::optional<HttpProgress> http_progress(std::string_view /*plugin*/, std::uint64_t /*id*/) { return std::nullopt; }
+    virtual void http_cancel(std::string_view /*plugin*/, std::uint64_t /*id*/) {}
     // The wider set's game (plugin_game.h); none by default.
     virtual Game& game() {
         static Game none;
@@ -101,6 +102,8 @@ public:
 
     // The plugins discovery found now: new ones load, changed ones reload, missing ones unload.
     void apply(const std::vector<Candidate>& found);
+    // The limits of every plugin here, those running now and those loaded after.
+    void set_limits(const Limits& limits);
     void tick(double dt_ms);
     void set_level(std::string level);
     // A trick of the local skater, to every plugin with events.tricks.
@@ -132,6 +135,9 @@ private:
     // A plugin that stopped itself (a limit, its errors) is closed and its commands released.
     void collect(Entry& entry);
     void release_commands(std::string_view id);
+    // The chat "/" commands the player typed, to their plugins; and the list to the chat when it changed.
+    void run_chat_commands();
+    void publish_chat_commands();
     Entry* find(std::string_view id);
 
     void log(std::string_view plugin, LogLevel level, std::string_view text) override;
@@ -140,9 +146,10 @@ private:
     std::string level() override;
     std::filesystem::path storage_file(std::string_view plugin) override;
     std::string claim_command(std::string_view plugin, std::string_view name) override;
+    std::string claim_chat_command(std::string_view plugin, std::string_view name) override;
     std::optional<SkaterState> skater() override { return environment_.skater(); }
-    Teleport teleport(std::string_view plugin, const Vec3& position, float heading) override {
-        return environment_.teleport(plugin, position, heading);
+    Teleport teleport(std::string_view plugin, const Vec3& position, float heading, std::optional<bool> on_board = std::nullopt) override {
+        return environment_.teleport(plugin, position, heading, on_board);
     }
     std::optional<Vec3> raycast(const Vec3& from, const Vec3& to) override { return environment_.raycast(from, to); }
     std::optional<ScoreState> score() override { return environment_.score(); }
@@ -158,6 +165,8 @@ private:
     std::string exposed(std::string_view target, std::vector<std::string>& names) override;
     bool emit(std::string_view source, std::string_view event, Json data) override;
     bool http(HttpRequest request) override { return environment_.http_request(std::move(request)); }
+    std::optional<HttpProgress> http_progress(std::string_view plugin, std::uint64_t id) override { return environment_.http_progress(plugin, id); }
+    void http_cancel(std::string_view plugin, std::uint64_t id) override { environment_.http_cancel(plugin, id); }
     Game& game() override { return environment_.game(); }
     bool authority() override { return side_ == Side::server; }
     // What the game did since the last tick, to the plugins with the permission for it.
@@ -178,6 +187,8 @@ private:
     std::string suffix_;
     std::map<std::string, Entry, std::less<>> entries_;
     std::map<std::string, std::string, std::less<>> commands_; // command name: plugin id
+    std::map<std::string, std::string, std::less<>> chat_commands_; // chat "/" command name: plugin id
+    bool chat_commands_changed_{};
     std::string level_;
     double next_save_{};
     SessionState session_;
@@ -190,12 +201,15 @@ private:
     };
     std::vector<Emitted> events_; // emitted since the last tick
     std::optional<std::uint32_t> skater_state_;
+    std::optional<Game::MenuState> menu_state_; // as last read, while a plugin has the menu permission
     std::uint64_t wipeouts_{};
     bool wipeouts_known_{};
     std::uint64_t chat_seen_{};
     bool chat_started_{};
     std::uint64_t track_revision_{};
     double next_track_{};
+    std::uint64_t favorites_generation_{};
+    bool favorites_known_{};
     bool throwdown_active_{};
 };
 }

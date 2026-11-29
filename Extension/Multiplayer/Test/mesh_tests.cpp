@@ -11,24 +11,6 @@
 #include <map>
 #include <set>
 
-// Game, plugin and profile hooks the session calls since these stubs were written: nothing to
-// hold, hide or relay without the game, as in the other stubs below.
-namespace dingosdk {
-bool prepare_on_board_teleport(std::uintptr_t, std::uintptr_t) noexcept { return true; }
-PlayerCardModel local_profile_player_card() { return {}; }
-}
-namespace dingosdk::skater_push {
-bool holding() noexcept { return false; }
-}
-namespace dingosdk::throwdowns::kit {
-Match match() noexcept { return {}; }
-bool hidden(std::uint64_t) noexcept { return false; }
-}
-namespace dingosdk::plugins {
-void receive_message(std::uint64_t, const std::vector<std::uint8_t>&) noexcept {}
-std::vector<std::vector<std::uint8_t>> take_outgoing() noexcept { return {}; }
-}
-
 namespace dingosdk {
 bool read_local_camera_transform(std::uintptr_t, std::uintptr_t, std::array<float, 16>&) noexcept { return false; }
 ParksModel simulated_parks;
@@ -98,6 +80,8 @@ std::string status() { return {}; }
 namespace dingosdk::profile_runtime {
 void install_script_error_log(std::uintptr_t) noexcept {}
 void install_board_wear_hold(std::uintptr_t) noexcept {}
+// No paid store items in the mesh's outfits (session.cpp leaves them out of reskate.session.outfit).
+bool reserved_cosmetic(std::string_view) { return false; }
 bool simulated_profile_store_ready = true;
 std::map<std::string, Json, std::less<>> simulated_profile;
 bool local_profile_store_ready() noexcept { return simulated_profile_store_ready; }
@@ -135,6 +119,22 @@ void VoiceChat::reset() {}
 void VoiceChat::process_native(std::uintptr_t) noexcept {}
 void VoiceChat::receive(const Packet&) {}
 std::vector<VoiceData> VoiceChat::take_capture() { return {}; }
+}
+// No plugins, throwdown kit, skater push or local profile: the session's calls into them find nothing.
+namespace dingosdk {
+bool prepare_on_board_teleport(std::uintptr_t, std::uintptr_t) noexcept { return false; }
+PlayerCardModel local_profile_player_card() { return {}; }
+}
+namespace dingosdk::skater_push {
+bool holding() noexcept { return false; }
+}
+namespace dingosdk::throwdowns::kit {
+Match match() noexcept { return {}; }
+bool hidden(std::uint64_t) noexcept { return false; }
+}
+namespace dingosdk::plugins {
+void receive_message(std::uint64_t, const std::vector<std::uint8_t>&, bool) noexcept {}
+std::vector<std::vector<std::uint8_t>> take_outgoing() noexcept { return {}; }
 }
 
 namespace dingosdk::multiplayer {
@@ -319,7 +319,7 @@ bool show_remote(std::uintptr_t, std::uintptr_t, const NativeFrame &, const Pose
     return true;
 }
 void remove_remote(std::uintptr_t) noexcept {}
-void update_remote_cosmetics(std::uintptr_t, const NativeFrame &, const Appearance &, std::string &) {}
+void update_remote_cosmetics(std::uintptr_t, const NativeFrame &, const Appearance &, std::uint64_t, std::string &) {}
 std::uint64_t remote_pose_updates() noexcept { return 0; }
 std::uint64_t remote_board_pose_updates() noexcept { return 0; }
 NativeAnimationStats remote_animation_stats() noexcept { return {}; }
@@ -368,6 +368,8 @@ void reset_audio() noexcept {}
 std::string native_audio_status() { return {}; }
 std::uint64_t captured_audio_frames() noexcept { return 0; }
 std::uint64_t played_audio_frames() noexcept { return 0; }
+void set_surface_sound(std::uint32_t, std::uint32_t) noexcept {}
+bool surface_sound_used() noexcept { return false; }
 void update_player_ui(std::uintptr_t, const Pose *, std::string) noexcept {}
 void update_party_position(const Pose *) noexcept {}
 std::string player_ui_status() { return {}; }
@@ -768,7 +770,7 @@ void role_checks() {
               player_role(host, id(host), true) == Role{nametag_centrix, "Centrix"},
           "A Centrix player who hosts is not shown as Centrix");
     simulated_identities.erase({id(host), L::centrix});
-    // A player who has turned their tag off (the Special page) is whatever they are in the lobby,
+    // A player who has turned their tag off (the STYLE tab) is whatever they are in the lobby,
     // to everyone: their appearance carries the choice through the host. Their items are a
     // separate choice, which leaves the tag alone.
     auto plain = packet(host, PacketKind::cosmetics, sim.now);
@@ -1180,6 +1182,54 @@ void object_sync_checks() {
         }), "Map travel retained object state or queued packets from the previous world");
     }
     std::cout << "32-player objects: late join, matching owner IDs, full parks, deltas, delete, spoof rejection, disconnect and world reset passed.\n";
+}
+void host_preferences_checks() {
+    auto &configured = session();
+    stop(configured, "Host preferences fixture");
+    const auto original_profile = profile_runtime::simulated_profile;
+    const auto original_preferences = configured.host_preferences;
+    struct CapacityCase {
+        const char *name;
+        std::optional<Json> stored;
+        unsigned expected;
+    };
+    const std::array<CapacityCase, 11> cases{{
+        {"missing", std::nullopt, 32},
+        {"wrong type", Json("250"), 32},
+        {"negative", Json(-1), 32},
+        {"zero", Json(0), 32},
+        {"one", Json(1), 32},
+        {"above wire limit", Json(251), 32},
+        {"minimum", Json(2), 2},
+        {"saved lobby", Json(16), 16},
+        {"lobby maximum", Json(32), 32},
+        {"old larger lobby", Json(33), 32},
+        {"old wire maximum", Json(250), 32},
+    }};
+    for (const auto &entry : cases) {
+        profile_runtime::simulated_profile.clear();
+        if (entry.stored) profile_runtime::simulated_profile["ReSkate.Host.Capacity"] = *entry.stored;
+        configured.host_preferences = {};
+        // Menus publish the remembered limit before the user changes any host option.
+        publish(configured);
+        const auto &saved = configured.view.saved_host;
+        check(saved.loaded && saved.capacity == static_cast<int>(entry.expected),
+              (std::string(entry.name) + ": host menu published an invalid remembered limit").c_str());
+        const auto result = command("host-config", "code " + std::to_string(saved.capacity) + " 30 Preference fixture");
+        check(configured.mode == Mode::host && configured.capacity == entry.expected,
+              (std::string(entry.name) + ": remembered host limit was refused by the real command parser").c_str());
+        (void)result;
+        stop(configured, "Host preferences fixture");
+    }
+    for (const auto invalid : {1U, 33U, 250U}) {
+        const auto result = command("host-config", "code " + std::to_string(invalid) + " 30 Invalid limit");
+        check(configured.mode == Mode::off && result == "Choose a player limit from 2 to 32.",
+              "A player-hosted lobby accepted a limit outside 2 to 32");
+    }
+    profile_runtime::simulated_profile = original_profile;
+    configured.host_preferences = original_preferences;
+    publish(configured);
+    std::cout << "Host preferences: 11 missing, invalid, saved and legacy capacity cases and 3 command refusals passed.\n";
 }
 void tick_settings_checks() {
     auto& configured = session();
@@ -2432,6 +2482,74 @@ void typing_checks() {
           "A missed stop notice left the dots up, or cleared the deadline");
     std::cout << "Typing notices: relay, stop and expiry passed.\n";
 }
+
+// A plugin's "/" command (reskate.chat.command): offered in the "/" list, kept on this PC when
+// typed, and never one of the session's own.
+void plugin_chat_command_checks() {
+    Simulation sim;
+    for (unsigned i = 0; i < 2; ++i) sim.add();
+    sim.run(60); sim.fresh(2);
+    auto &first = *sim.nodes[1];
+    set_plugin_chat_commands({{"posebox", "emote", "<name|off>", "Play an emote"}, {"rogue", "party", "", "Not the chat's"}});
+    const auto list = chat_commands(first);
+    check(std::any_of(list.begin(), list.end(), [](const auto &c) {
+              return c.name == "/emote" && c.usage == "/emote <name|off>" && c.description == "Play an emote (posebox)";
+          }),
+          "A plugin's command is not in the \"/\" list");
+    check(queue_plugin_chat_command(first, "emote", "  floss now  "), "A plugin's command was not kept");
+    check(!queue_plugin_chat_command(first, "party", "list"), "A plugin took the chat's own /party");
+    check(!queue_plugin_chat_command(first, "dance", ""), "A command no plugin has was kept");
+    const auto calls = take_plugin_chat_commands();
+    check(calls.size() == 1 && calls[0].name == "emote" && calls[0].arguments == "floss now", "The typed command did not come through trimmed");
+    check(take_plugin_chat_commands().empty(), "A typed command came through twice");
+    for (int i = 0; i < 40; ++i) (void)queue_plugin_chat_command(first, "emote", "x");
+    check(take_plugin_chat_commands().size() == 32, "Typed commands piled up past 32");
+    set_plugin_chat_commands({});
+    check(!queue_plugin_chat_command(first, "emote", ""), "A command was kept after its plugin let it go");
+    std::cout << "Plugin chat commands: listed, kept here and refused for the chat's own passed.\n";
+}
+
+// Ignoring a player (/ignore): their chat lines and typing dots stop on the PC that ignores them
+// only, their voice is muted there, they show as ignored in its roster, and /unignore by a name
+// start brings them back.
+void ignore_checks() {
+    Simulation sim;
+    for (unsigned i = 0; i < 3; ++i) sim.add();
+    sim.run(60); sim.fresh(3);
+    auto &host = *sim.nodes[0], &first = *sim.nodes[1], &second = *sim.nodes[2];
+    const auto id = [](const Session &s) { return s.transport.status().local_id; };
+    const auto heard = [](const Session &s, std::string_view text) {
+        return std::any_of(s.chat.begin(), s.chat.end(), [&](const auto &line) { return line.text == text; });
+    };
+    const auto name = peer_name(second, *find_peer(second, id(first)));
+    check(ignore_command(second, "ignore", "") == "/ignore <player>", "/ignore without a player did not say how");
+    const auto said = ignore_command(second, "ignore", std::to_string(id(first)));
+    check(ignored(second, id(first)) && said.starts_with("You ignore " + name), "/ignore by SteamID64 did not ignore the player");
+    check(ignore_command(second, "ignore", name).find("already") != std::string::npos, "Ignoring twice was not noticed");
+    check(!ignored(host, id(first)), "Ignoring a player changed another PC");
+    check(send_chat(first, "can you see this").empty(), "The ignored player's chat was refused");
+    sim.run(20);
+    check(heard(host, "can you see this") && !heard(second, "can you see this"), "An ignored player's chat line showed, or was lost for others");
+    send_typing(first, true);
+    sim.run(4);
+    check(find_peer(host, id(first))->typing_until > sim.now && find_peer(second, id(first))->typing_until == 0,
+          "An ignored player's typing dots showed, or stopped for others");
+    send_typing(first, false);
+    publish(second);
+    const auto roster = second.view.roster;
+    const auto row = std::find_if(roster.begin(), roster.end(), [&](const auto &p) { return p.id == id(first); });
+    check(row != roster.end() && row->ignored, "The roster does not show the player as ignored");
+    check(second.view.ignored.size() == 1 && second.view.ignored[0].id == id(first) && second.view.ignored[0].name == name,
+          "The menus' ignored list does not have the player and their name");
+    check(ignore_command(second, "ignored", "").find(name) != std::string::npos, "/ignored does not list the player");
+    check(ignore_command(second, "unignore", "zz-nobody").starts_with("You don't ignore"), "/unignore matched nobody's name");
+    check(ignore_command(second, "unignore", name).starts_with("You no longer ignore") && !ignored(second, id(first)),
+          "/unignore by name did not stop ignoring");
+    check(send_chat(first, "and now").empty(), "The player's chat was refused");
+    sim.run(20);
+    check(heard(second, "and now"), "A player no longer ignored is still not heard");
+    std::cout << "Ignoring: chat, typing, roster and unignore on one PC only passed.\n";
+}
 } // namespace
 } // namespace dingosdk::multiplayer
 int main(int argc, char **argv) {
@@ -2448,6 +2566,7 @@ int main(int argc, char **argv) {
         dingosdk::simulated_host_layers = {};
         dingosdk::multiplayer::join_tick_checks();
         dingosdk::multiplayer::tick_settings_checks();
+        dingosdk::multiplayer::host_preferences_checks();
         if (argc == 2 && std::string_view(argv[1]) == "--parks-only") {
             dingosdk::multiplayer::random_park_sync_checks(); return 0;
         }
@@ -2483,6 +2602,8 @@ int main(int argc, char **argv) {
         dingosdk::multiplayer::mesh_checks();
         dingosdk::multiplayer::throwdown_routing_checks();
         dingosdk::multiplayer::typing_checks();
+        dingosdk::multiplayer::plugin_chat_command_checks();
+        dingosdk::multiplayer::ignore_checks();
         dingosdk::multiplayer::party_checks();
         dingosdk::multiplayer::role_checks();
         dingosdk::multiplayer::global_ban_checks();

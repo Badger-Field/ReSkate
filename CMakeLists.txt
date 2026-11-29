@@ -17,7 +17,6 @@ endif()
 
 include(cmake/ProjectOptions.cmake)
 include(cmake/Dependencies.cmake)
-include(cmake/CustomScriptData.cmake)
 include(cmake/Core.cmake)
 if(WIN32)
     include(cmake/Features.cmake)
@@ -29,7 +28,6 @@ if(WIN32)
     include(cmake/CrashReport.cmake)
 endif()
 
-option(DINGOSDK_BUILD_TESTS "Build logging regression tests" OFF)
 option(DINGOSDK_BUILD_PARK_EDITOR_TESTS "Build park editor regression tests" OFF)
 option(DINGOSDK_BUILD_TRAINER_TESTS "Build the trainer's tools and regression tests" OFF)
 if(DINGOSDK_BUILD_PARK_EDITOR_TESTS)
@@ -44,7 +42,9 @@ if(DINGOSDK_BUILD_PARK_EDITOR_TESTS AND WIN32)
     add_test(NAME park_editor COMMAND dingosdk_park_editor_tests "${CMAKE_CURRENT_BINARY_DIR}/editor-fixtures")
     add_executable(dingosdk_park_editor_ui_tests Extension/UI/Overlay/Test/park_editor_tests.cpp
         Extension/UI/Overlay/park_editor.cpp Extension/UI/Overlay/park_editor_actions.cpp
-        Extension/UI/Overlay/park_editor_panels.cpp Extension/UI/Overlay/park_editor_viewport.cpp Extension/UI/Overlay/park_previews.cpp)
+        Extension/UI/Overlay/park_editor_panels.cpp Extension/UI/Overlay/park_editor_project.cpp
+        Extension/UI/Overlay/park_editor_hotbar.cpp Extension/UI/Overlay/park_editor_rail.cpp
+        Extension/UI/Overlay/park_editor_viewport.cpp Extension/UI/Overlay/park_previews.cpp)
     target_link_libraries(dingosdk_park_editor_ui_tests PRIVATE dingosdk_imgui dingosdk_json dingosdk_game_archives dingosdk_content_cache dingosdk_logging)
     add_test(NAME park_editor_ui COMMAND dingosdk_park_editor_ui_tests "${CMAKE_CURRENT_BINARY_DIR}/editor-preview" "${DINGOSDK_TEST_GAME_ROOT}")
     add_executable(dingosdk_park_editor_transaction_tests Extension/Objects/ParkEditor/Test/park_editor_transaction_tests.cpp)
@@ -56,12 +56,23 @@ if(DINGOSDK_BUILD_PARK_EDITOR_TESTS AND WIN32)
     add_executable(dingosdk_profile_change_tests Extension/Profile/Test/profile_change_tests.cpp)
     target_link_libraries(dingosdk_profile_change_tests PRIVATE dingosdk_local_profile)
     add_test(NAME profile_changes COMMAND dingosdk_profile_change_tests)
+    # The front page in the pause menu's HUB tab: a news post's date, and the patch notes read from
+    # ReSkate's releases on GitHub (Extension/News/patch_notes.h).
+    add_executable(dingosdk_news_tests Extension/News/Test/news_tests.cpp Extension/News/patch_notes.cpp Launcher/thunderstore.cpp)
+    target_link_libraries(dingosdk_news_tests PRIVATE dingosdk_local_profile dingosdk_miniz)
+    target_include_directories(dingosdk_news_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME news COMMAND dingosdk_news_tests)
     add_executable(dingosdk_music_favorites_tests Extension/Music/Test/local_music_favorites_tests.cpp)
     target_link_libraries(dingosdk_music_favorites_tests PRIVATE dingosdk_local_profile)
     add_test(NAME music_favorites COMMAND dingosdk_music_favorites_tests)
     add_executable(dingosdk_object_categories_tests Extension/Objects/Test/object_categories_tests.cpp)
     target_link_libraries(dingosdk_object_categories_tests PRIVATE dingosdk_local_profile)
     add_test(NAME object_categories COMMAND dingosdk_object_categories_tests)
+    # reskate.objects.physics motion rules on a placement's client replica and server copy
+    # (Extension/Objects/placement_motion.h).
+    add_executable(dingosdk_placement_motion_tests Extension/Objects/Test/placement_motion_tests.cpp)
+    target_include_directories(dingosdk_placement_motion_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME placement_motion COMMAND dingosdk_placement_motion_tests)
     # The park editor's native ray (Extension/Objects/ParkEditor/park_editor_surface.h) over a
     # constructed result: the editor's own rules and exclusions, and the counted cast behind
     # reskate.world.probe and the ray batches (clear, hit and malformed results, presets and
@@ -78,11 +89,11 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS)
     if(WIN32)
         add_executable(dingosdk_https_download_timeout_tests Engine/Vfs/Test/https_download_timeout_tests.cpp)
         target_include_directories(dingosdk_https_download_timeout_tests PRIVATE "${PROJECT_SOURCE_DIR}")
-        target_link_libraries(dingosdk_https_download_timeout_tests PRIVATE winhttp)
+        target_link_libraries(dingosdk_https_download_timeout_tests PRIVATE winhttp dingosdk_https_trust)
         add_test(NAME https_download_timeout COMMAND dingosdk_https_download_timeout_tests
             "${CMAKE_CURRENT_BINARY_DIR}/https-download-fixtures")
         add_executable(dingosdk_map_download_timeout_tests Extension/Assets/Test/map_download_timeout_tests.cpp
-            Engine/Vfs/thunderstore_package.cpp)
+            Engine/Vfs/thunderstore_package.cpp Extension/Plugins/plugin_server_scope.cpp)
         target_include_directories(dingosdk_map_download_timeout_tests PRIVATE "${PROJECT_SOURCE_DIR}")
         target_link_libraries(dingosdk_map_download_timeout_tests PRIVATE dingosdk_json)
         add_test(NAME map_download_timeout COMMAND dingosdk_map_download_timeout_tests
@@ -277,11 +288,6 @@ endif()
 if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_velocity_boost_tests Engine/Game/Skater/Test/velocity_boost_tests.cpp)
     add_test(NAME velocity_boost COMMAND dingosdk_velocity_boost_tests)
-    if(EXISTS "${PROJECT_SOURCE_DIR}/tests/first_person_spring_tests.cpp")
-        add_executable(dingosdk_first_person_spring_tests tests/first_person_spring_tests.cpp)
-        target_include_directories(dingosdk_first_person_spring_tests PRIVATE "${PROJECT_SOURCE_DIR}")
-        add_test(NAME first_person_spring COMMAND dingosdk_first_person_spring_tests)
-    endif()
     add_executable(dingosdk_first_person_stabilize_tests Engine/Game/Skater/Test/first_person_stabilize_tests.cpp)
     target_include_directories(dingosdk_first_person_stabilize_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME first_person_stabilize COMMAND dingosdk_first_person_stabilize_tests)
@@ -320,6 +326,9 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     add_executable(dingosdk_loading_screen_tests Extension/World/Test/loading_screen_tests.cpp)
     target_include_directories(dingosdk_loading_screen_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME loading_screen_selection COMMAND dingosdk_loading_screen_tests)
+    add_executable(dingosdk_time_of_day_lighting_tests Extension/World/Test/time_of_day_lighting_tests.cpp)
+    target_include_directories(dingosdk_time_of_day_lighting_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME time_of_day_lighting COMMAND dingosdk_time_of_day_lighting_tests)
     add_test(NAME native_menu_browser COMMAND dingosdk_native_menu_view_tests)
     add_executable(dingosdk_native_tools_view_tests Extension/UI/NativeMenu/Test/native_tools_view_tests.cpp)
     target_include_directories(dingosdk_native_tools_view_tests PRIVATE "${PROJECT_SOURCE_DIR}")
@@ -347,7 +356,8 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     target_include_directories(dingosdk_custom_throwdown_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME custom_throwdowns COMMAND dingosdk_custom_throwdown_tests)
     add_executable(dingosdk_multiplayer_native_tests
-        Extension/Multiplayer/Test/native_layout_tests.cpp Extension/Multiplayer/Net/protocol.cpp)
+        Extension/Multiplayer/Test/native_layout_tests.cpp Extension/Multiplayer/Net/protocol.cpp
+        Extension/Multiplayer/Remote/stand_ins.cpp)
     add_test(NAME multiplayer_native_layout COMMAND dingosdk_multiplayer_native_tests)
     add_executable(dingosdk_multiplayer_lobby_tests
         Extension/Multiplayer/Test/lobby_tests.cpp Extension/Multiplayer/Steam/steam_lobbies.cpp
@@ -400,23 +410,6 @@ if(DINGOSDK_BUILD_MULTIPLAYER_TESTS AND WIN32)
     target_link_libraries(dingosdk_server_load_tests PRIVATE dingosdk_launcher_support dingosdk_world_layer_scan dingosdk_json
         dingosdk_lz4 dingosdk_zstd dingosdk_logging dingosdk_miniz dingosdk_word_filter dingosdk_https winhttp bcrypt winmm
         dingosdk_plugins)
-endif()
-# The route and logging tests live in the local, untracked tests/ folder.
-option(DINGOSDK_BUILD_ROUTE_TESTS "Build native route cycle regression tests" OFF)
-if(DINGOSDK_BUILD_ROUTE_TESTS AND EXISTS "${PROJECT_SOURCE_DIR}/tests/route_cycle_tests.cpp")
-    enable_testing()
-    add_executable(dingosdk_route_cycle_tests tests/route_cycle_tests.cpp)
-    target_include_directories(dingosdk_route_cycle_tests PRIVATE "${PROJECT_SOURCE_DIR}")
-    add_test(NAME route_cycle_guard COMMAND dingosdk_route_cycle_tests)
-    add_executable(dingosdk_route_endpoint_tests tests/route_endpoint_tests.cpp)
-    target_link_libraries(dingosdk_route_endpoint_tests PRIVATE dingosdk_hooks)
-    add_test(NAME route_endpoint_guard COMMAND dingosdk_route_endpoint_tests)
-endif()
-if(DINGOSDK_BUILD_TESTS AND EXISTS "${PROJECT_SOURCE_DIR}/tests/logging_tests.cpp")
-    enable_testing()
-    add_executable(dingosdk_logging_tests tests/logging_tests.cpp)
-    target_link_libraries(dingosdk_logging_tests PRIVATE dingosdk_logging)
-    add_test(NAME logging_regressions COMMAND dingosdk_logging_tests)
 endif()
 if(DINGOSDK_BUILD_TESTS)
     enable_testing()
@@ -501,10 +494,17 @@ if(DINGOSDK_BUILD_ANIMATION_STUDIO_TESTS)
     add_test(NAME carry COMMAND dingosdk_carry_tests)
     # A joint set to a place (reskate.skater.pose's place): in a frame, its children kept, the order.
     add_executable(dingosdk_pose_place_tests Extension/Skater/Test/pose_place_tests.cpp Extension/Skater/pose_place.cpp
+        Extension/Skater/pose_replay.cpp Extension/Skater/pose_offset.cpp
         Extension/AnimationStudio/anim_core.cpp)
     target_include_directories(dingosdk_pose_place_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(dingosdk_pose_place_tests PRIVATE dingosdk_json)
     add_test(NAME pose_place COMMAND dingosdk_pose_place_tests)
+    # A joint moved on top of the pose as it is drawn (reskate.skater.pose's offsets), not the animation's.
+    add_executable(dingosdk_pose_offset_tests Extension/Skater/Test/pose_offset_tests.cpp Extension/Skater/pose_offset.cpp
+        Extension/AnimationStudio/anim_core.cpp)
+    target_include_directories(dingosdk_pose_offset_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(dingosdk_pose_offset_tests PRIVATE dingosdk_json)
+    add_test(NAME pose_offset COMMAND dingosdk_pose_offset_tests)
 endif()
 option(DINGOSDK_BUILD_REPLAY_KEYFRAMES_TESTS "Build replay keyframe smoothing regression tests" OFF)
 if(DINGOSDK_BUILD_REPLAY_KEYFRAMES_TESTS)
@@ -524,6 +524,16 @@ if(DINGOSDK_BUILD_XRAY_TESTS)
     target_include_directories(dingosdk_xray_skeleton_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(dingosdk_xray_skeleton_tests PRIVATE dingosdk_game_archives dingosdk_logging)
     add_test(NAME xray_skeleton COMMAND dingosdk_xray_skeleton_tests "${DINGOSDK_TEST_GAME_ROOT}")
+endif()
+option(DINGOSDK_BUILD_HOOKS_TESTS "Build the hook service's patch helper tests" OFF)
+if(DINGOSDK_BUILD_HOOKS_TESTS AND WIN32)
+    enable_testing()
+    # Table and import slots swapped and put back, and jumps, bytes and breakpoints written into an
+    # executable page the test owns and run (Engine/Core/Hooks/patches.h).
+    add_executable(dingosdk_hooks_tests Engine/Core/Hooks/Test/patches_tests.cpp)
+    target_include_directories(dingosdk_hooks_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(dingosdk_hooks_tests PRIVATE dingosdk_hooks)
+    add_test(NAME hooks_patches COMMAND dingosdk_hooks_tests)
 endif()
 option(DINGOSDK_BUILD_CAPTURE_TESTS "Build screen capture regression tests" OFF)
 if(DINGOSDK_BUILD_CAPTURE_TESTS AND TARGET dingosdk_capture)
@@ -550,14 +560,20 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS)
     # run without Windows.
     add_executable(dingosdk_plugin_tests Extension/Plugins/Test/plugin_tests.cpp)
     target_include_directories(dingosdk_plugin_tests PRIVATE "${PROJECT_SOURCE_DIR}")
-    target_link_libraries(dingosdk_plugin_tests PRIVATE dingosdk_plugins)
+    # (miniz: the tests pack the zips they hand the unpacker.)
+    target_link_libraries(dingosdk_plugin_tests PRIVATE dingosdk_plugins dingosdk_miniz)
     if(NOT WIN32)
         # The Linux plugins library leaves out finding plugins among the mods; the tests need it.
         target_sources(dingosdk_plugin_tests PRIVATE Extension/Plugins/plugin_discovery.cpp Engine/Vfs/mod_list.cpp)
     endif()
-    # It also runs the test plugins in contrib/plugins.
+    # Where its fixtures are (Extension/Plugins/Test/fixtures).
     target_compile_definitions(dingosdk_plugin_tests PRIVATE "RESKATE_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
     add_test(NAME plugins COMMAND dingosdk_plugin_tests)
+    # The item grids' search and order (Extension/Customization/item_browser_order.h), pure, so it
+    # runs on Linux too.
+    add_executable(dingosdk_item_browser_order_tests Extension/Customization/Test/item_browser_order_tests.cpp)
+    target_include_directories(dingosdk_item_browser_order_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME item_browser_order COMMAND dingosdk_item_browser_order_tests)
     # reskate.viewmodel's file and clips (Extension/UI/Overlay/viewmodel_model.h), and the FPS plugin's
     # exported pistol when contrib/plugins has it.
     add_executable(dingosdk_viewmodel_tests Extension/UI/Overlay/Test/viewmodel_model_tests.cpp Extension/UI/Overlay/viewmodel_model.cpp)
@@ -566,8 +582,8 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS)
 endif()
 if(DINGOSDK_BUILD_PLUGIN_TESTS AND WIN32)
     # The owned-body service itself (Extension/World/owned_bodies.cpp), over a constructed local
-    # client, physics world and TLS: ray batches, measured contact, presets, categories and
-    # preparation. The test includes owned_bodies.cpp once and defines the hook, No Bail, session
+    # client, physics world and TLS: ray batches, measured contact, presets, categories,
+    # preparation and re-activating a parked body. The test includes owned_bodies.cpp once and defines the hook, No Bail, session
     # and ray functions it calls; do not add a second object for any of them.
     add_executable(dingosdk_owned_body_source_tests Extension/World/Test/owned_body_source_tests.cpp)
     target_include_directories(dingosdk_owned_body_source_tests PRIVATE "${PROJECT_SOURCE_DIR}")
@@ -593,6 +609,19 @@ if(DINGOSDK_BUILD_PLUGIN_TESTS AND WIN32)
     add_executable(dingosdk_trick_watch_tests Extension/Skater/Test/trick_watch_tests.cpp Extension/Skater/trick_watch.cpp)
     target_include_directories(dingosdk_trick_watch_tests PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME trick_watch COMMAND dingosdk_trick_watch_tests)
+    # The songs' titles the trick feed leaves out (Extension/Skater/trick_feed_songs.h): never a trick's name.
+    add_executable(dingosdk_trick_feed_songs_tests Extension/Skater/Test/trick_feed_songs_tests.cpp)
+    target_include_directories(dingosdk_trick_feed_songs_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME trick_feed_songs COMMAND dingosdk_trick_feed_songs_tests)
+    # A plugin's own line in skate.'s score HUD (Extension/UI/score_line.h): one plugin's at a time, the
+    # yield to skate.'s own line, the take-out that is never dropped.
+    add_executable(dingosdk_score_line_tests Extension/UI/Test/score_line_tests.cpp)
+    target_include_directories(dingosdk_score_line_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME score_line COMMAND dingosdk_score_line_tests)
+    # The local player's open challenge attempts (Extension/Progression/challenge_attempts.h).
+    add_executable(dingosdk_challenge_attempts_tests Extension/Progression/Test/challenge_attempts_tests.cpp)
+    target_include_directories(dingosdk_challenge_attempts_tests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME challenge_attempts COMMAND dingosdk_challenge_attempts_tests)
     # The board's shader parameters (Extension/Customization/board_material.h): the walk over a board
     # laid out as the game holds it, what plugins may set, and holding and putting back.
     add_executable(dingosdk_board_material_tests Extension/Customization/Test/board_material_tests.cpp)
@@ -610,7 +639,7 @@ foreach(target IN LISTS project_targets)
     if(target_kind STREQUAL "UTILITY")
         continue()
     endif()
-    if(NOT target MATCHES "^(dingosdk_imgui|dingosdk_detours|dingosdk_sqlite|dingosdk_lz4|dingosdk_zstd|dingosdk_miniz|dingosdk_monocypher|dingosdk_luau|dingosdk_spotify_device)$")
+    if(NOT target MATCHES "^(dingosdk_imgui|dingosdk_detours|dingosdk_sqlite|dingosdk_lz4|dingosdk_zstd|dingosdk_miniz|dingosdk_monocypher|dingosdk_luau)$")
         dingosdk_configure_target(${target})
     endif()
 endforeach()

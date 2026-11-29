@@ -8,9 +8,9 @@
 #include <cmath>
 
 // The parts of the reskate API that reach players and other games: drawing on the overlay
-// (overlay), toasts, menu panels (menu), menu sounds (audio.ui), the mod list (mods.read), the
-// session (session.read) and messages to the same plugin elsewhere (net.session). As in
-// plugin_api.cpp, every value is checked before it leaves the VM.
+// (overlay), toasts, menu panels (menu), menu sounds (audio.ui), the mod list and where an item
+// comes from (mods.read), the session (session.read) and messages to the same plugin elsewhere
+// (net.session). As in plugin_api.cpp, every value is checked before it leaves the VM.
 namespace dingosdk::plugins {
 namespace {
 float finite(lua_State* L, int index, const char* what) {
@@ -70,7 +70,15 @@ plugin_ui::Style style_of(lua_State* L, int index) {
         else if (font == "heading") style.font = 2;
         else if (font == "title") style.font = 3;
         else if (font == "title_large") style.font = 4;
-        else luaL_error(L, "font is \"bold\", \"body\", \"heading\", \"title\" or \"title_large\"");
+        else if (font.find_first_of("./") != std::string::npos) {
+            // A font file of the plugin's own package, which its manifest's "fonts" names: the style
+            // carries its number there. Its metrics are asked for now, so whatever draws the text has
+            // them; one that cannot be read is "body" from here on, measured and drawn alike.
+            auto& plugin = plugin_of(L);
+            style.font = plugin.font_number(font);
+            if (!style.font) luaL_error(L, "a font file is named in the manifest's \"fonts\" first");
+            if (!plugin.font_metrics(style.font)) style.font = 1;
+        } else luaL_error(L, "font is \"bold\", \"body\", \"heading\", \"title\", \"title_large\" or a font file of the manifest's \"fonts\"");
     }
     lua_pop(L, 1);
     // A picture's source rectangle, {u0, v0, u1, v1} from 0 to 1: one glyph of a font atlas, a tile.
@@ -146,9 +154,36 @@ struct UiApi {
         add(L, plugin, {kind, {point(L, 2, "the circle's centre")}, radius, {}, style_of(L, 4)});
         return 0;
     }
-    // A picture of the package's own (PNG or JPG), as the overlay loads it: its file's full path.
+    // A picture of the package's own (PNG or JPG), as the overlay loads it: its file's full path. Or,
+    // "data:<path>", one in the plugin's data folder (a cover it made, an icon it downloaded): its
+    // file's full path, "|" and a stamp, looked at again twice a second, so a file written again shows.
     static std::string image_file(lua_State* L, Plugin& plugin, int index) {
-        const auto path = checked_text(L, index, 200, "a picture's path");
+        index = lua_absindex(L, index);
+        const auto path = checked_text(L, index, 206, "a picture's path");
+        if (path.starts_with("data:")) {
+            need(L, plugin, "files", "a data: picture");
+            const double now = plugin.services_.now_ms();
+            auto& image = plugin.data_images_[path];
+            if (now - image.checked < 500) return image.name;
+            if (plugin.data_images_.size() > plugin.limits_.images) {
+                plugin.data_images_.erase(path);
+                luaL_error(L, "a plugin draws at most %d different pictures", static_cast<int>(plugin.limits_.images));
+            }
+            auto extension = std::filesystem::path(path).extension().string();
+            std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (extension != ".png" && extension != ".jpg" && extension != ".jpeg") {
+                plugin.data_images_.erase(path);
+                luaL_error(L, "a picture is a .png or .jpg file");
+            }
+            const auto inside = data_path(L, index, path.substr(5), false);
+            std::filesystem::path file;
+            std::uint64_t stamp = 0;
+            image.checked = now;
+            // (One that is not there, or not yet, has no name: nothing is drawn for it.)
+            if (!game_of(plugin).files_place(plugin.id(), inside, file, stamp).empty() || !stamp) return image.name = {};
+            const auto utf8 = file.u8string();
+            return image.name = std::string(utf8.begin(), utf8.end()) + "|" + std::to_string(stamp);
+        }
         if (const auto found = plugin.image_files_.find(path); found != plugin.image_files_.end()) return found->second;
         if (plugin.image_files_.size() >= plugin.limits_.images)
             luaL_error(L, "a plugin draws at most %d different pictures", static_cast<int>(plugin.limits_.images));
@@ -165,6 +200,7 @@ struct UiApi {
     static int image(lua_State* L) {
         auto& plugin = drawing(L);
         auto file = image_file(L, plugin, 2);
+        if (file.empty()) return 0; // a data folder's picture that is not there
         add(L, plugin, {plugin_ui::Shape::Kind::image, {point(L, 3, "a picture's top left"), point(L, 4, "a picture's bottom right")}, 0,
                         std::move(file), style_of(L, 5)});
         return 0;
@@ -173,9 +209,31 @@ struct UiApi {
     static int world_image(lua_State* L) {
         auto& plugin = drawing(L);
         auto file = image_file(L, plugin, 2);
+        if (file.empty()) return 0;
         const float height = finite(L, 4, "the picture's height");
         if (!(height > 0 && height <= 1000)) luaL_argerror(L, 4, "a height is more than 0 and at most 1000 metres");
         add(L, plugin, {plugin_ui::Shape::Kind::world_image, {point(L, 3, "the picture's place")}, height, std::move(file), style_of(L, 5)});
+        return 0;
+    }
+    // d:game_map(top_left, bottom_right, {centre, range, heading, colour}): the game's own map of the
+    // level (the pause screen's) in a box, for a minimap: the part about the world place `centre`,
+    // `range` metres (5 to 2000) from the box's middle to its side, the way `heading` faces upward
+    // (radians, as reskate.skater.heading gives it; 0 when left out). Nothing is drawn where the
+    // level has no map (reskate.world.map() is nil) or while it is being read.
+    static int game_map(lua_State* L) {
+        auto& plugin = drawing(L);
+        luaL_checktype(L, 4, LUA_TTABLE);
+        plugin_ui::Shape shape{plugin_ui::Shape::Kind::game_map, {point(L, 2, "the map's top left"), point(L, 3, "the map's bottom right")}, 0, {}, style_of(L, 4)};
+        lua_getfield(L, 4, "centre");
+        shape.points.push_back(point(L, -1, "the map's centre"));
+        lua_pop(L, 1);
+        if (lua_getfield(L, 4, "range") == LUA_TNIL) luaL_error(L, "a map needs a range: the metres from its middle to its side");
+        shape.radius = finite(L, -1, "range");
+        if (!(shape.radius >= 5 && shape.radius <= 2000)) luaL_error(L, "a range is 5 to 2000 metres");
+        lua_pop(L, 1);
+        if (lua_getfield(L, 4, "heading") != LUA_TNIL) shape.turn = finite(L, -1, "heading");
+        lua_pop(L, 1);
+        add(L, plugin, std::move(shape));
         return 0;
     }
     // d:game_image(name, top_left, bottom_right, style): one of the game's own pictures; style.fit
@@ -268,8 +326,149 @@ struct UiApi {
             shape.points.push_back(point(L, -1, "a polygon's point"));
             lua_pop(L, 1);
         }
+        // style.closed = false: an outline that does not go back to its first point (a line through
+        // the points: an arc, a graph's curve). A filled polygon is always closed.
+        if (lua_istable(L, 3)) {
+            if (lua_getfield(L, 3, "closed") != LUA_TNIL && !lua_toboolean(L, -1)) shape.fit = 1;
+            lua_pop(L, 1);
+        }
         add(L, plugin, std::move(shape));
         return 0;
+    }
+    // d:mesh(corners, triangles, style): triangles of the plugin's own, for a shape no other call draws
+    // (a torn edge, a ribbon, a picture cut to a shape). `corners` is a flat list of numbers, five a
+    // corner: x, y (the window's pixels), u, v (its place in the picture, 0 to 1) and its colour
+    // (0xRRGGBBAA). `triangles` is a flat list of corner numbers from 1, three a triangle.
+    // style.image: a picture of the package (or "data:" and one of the data folder), drawn through the
+    // corners' u and v and tinted by their colours; without one the triangles are their colours alone.
+    static int mesh(lua_State* L) {
+        auto& plugin = drawing(L);
+        luaL_checktype(L, 2, LUA_TTABLE);
+        luaL_checktype(L, 3, LUA_TTABLE);
+        const int numbers = lua_objlen(L, 2), triangles = lua_objlen(L, 3);
+        if (numbers < 15 || numbers % 5 != 0 || numbers / 5 > 8192) luaL_argerror(L, 2, "a mesh has 3 to 8192 corners, five numbers each: x, y, u, v, colour");
+        if (triangles < 3 || triangles % 3 != 0 || triangles > 3 * 16384) luaL_argerror(L, 3, "a mesh has 1 to 16384 triangles, three corner numbers each");
+        const int corners = numbers / 5;
+        plugin.mesh_corners_ += static_cast<std::size_t>(corners);
+        if (plugin.mesh_corners_ > plugin.limits_.mesh_corners) {
+            if (const double now = plugin.services_.now_ms(); now - plugin.shapes_warned_at_ >= 10000) {
+                plugin.shapes_warned_at_ = now;
+                plugin.log(LogLevel::warn, "more than " + std::to_string(plugin.limits_.mesh_corners) + " mesh corners in a frame: the rest are left out");
+            }
+            return 0;
+        }
+        plugin_ui::Shape shape{plugin_ui::Shape::Kind::mesh};
+        if (lua_istable(L, 4)) {
+            const bool pictured = lua_getfield(L, 4, "image") != LUA_TNIL;
+            if (pictured) shape.text = image_file(L, plugin, -1);
+            lua_pop(L, 1);
+            if (pictured && shape.text.empty()) return 0; // a data folder's picture that is not there
+        }
+        shape.points.reserve(static_cast<std::size_t>(corners));
+        shape.uvs.reserve(static_cast<std::size_t>(corners));
+        shape.colours.reserve(static_cast<std::size_t>(corners));
+        for (int i = 0; i < corners; ++i) {
+            float value[4];
+            for (int j = 0; j < 4; ++j) {
+                lua_rawgeti(L, 2, i * 5 + j + 1);
+                value[j] = finite(L, -1, "a mesh corner");
+                lua_pop(L, 1);
+            }
+            lua_rawgeti(L, 2, i * 5 + 5);
+            shape.colours.push_back(colour_of(L, -1));
+            lua_pop(L, 1);
+            shape.points.push_back({value[0], value[1], 0});
+            shape.uvs.push_back({value[2], value[3]});
+        }
+        shape.indices.reserve(static_cast<std::size_t>(triangles));
+        for (int i = 1; i <= triangles; ++i) {
+            lua_rawgeti(L, 3, i);
+            const double corner = luaL_checknumber(L, -1);
+            if (!(corner >= 1 && corner <= corners) || corner != std::floor(corner)) luaL_error(L, "a triangle names a corner the mesh does not have");
+            shape.indices.push_back(static_cast<std::uint16_t>(corner - 1));
+            lua_pop(L, 1);
+        }
+        add(L, plugin, std::move(shape));
+        return 0;
+    }
+    // d:mark(): a place in this frame's drawing, as a number, for d:adjust.
+    static int mark(lua_State* L) {
+        auto& plugin = drawing(L);
+        if (plugin.marks_ >= 4096) luaL_error(L, "at most 4096 marks in a frame");
+        plugin_ui::Shape shape{plugin_ui::Shape::Kind::mark};
+        shape.seed = ++plugin.marks_;
+        add(L, plugin, std::move(shape));
+        lua_pushnumber(L, plugin.marks_);
+        return 1;
+    }
+    // d:adjust(mark, {rotate, about, offset, alpha, fade}): everything drawn since the mark, turned
+    // `rotate` radians about the point `about`, then moved by `offset`, and its opacity multiplied by
+    // `alpha` (0 to 1): a label drawn tilted, a card that slides in as it fades in. `fade` =
+    // {top, bottom, band, taller} fades it out towards a top and a bottom edge (the window's y, either
+    // left out for none) over `band` pixels (at 1080 lines; 18 when left out), as a scrolled list fades
+    // at its ends in place of cutting its rows; shapes taller than `taller` pixels (at 1080 lines)
+    // are left as they are, so the sheet behind a list does not fade with its rows.
+    static int adjust(lua_State* L) {
+        auto& plugin = drawing(L);
+        const double number = luaL_checknumber(L, 2);
+        if (!(number >= 1 && number <= plugin.marks_) || number != std::floor(number)) luaL_argerror(L, 2, "not a mark of this frame (d:mark)");
+        luaL_checktype(L, 3, LUA_TTABLE);
+        plugin_ui::Shape shape{plugin_ui::Shape::Kind::adjust, {plugin_ui::Vec3{}, plugin_ui::Vec3{}, plugin_ui::Vec3{}}};
+        shape.seed = static_cast<std::uint32_t>(number);
+        if (lua_getfield(L, 3, "rotate") != LUA_TNIL) shape.turn = finite(L, -1, "rotate");
+        lua_pop(L, 1);
+        if (lua_getfield(L, 3, "about") != LUA_TNIL) shape.points[0] = point(L, -1, "about");
+        else if (shape.turn != 0) luaL_error(L, "rotate needs about: the point it turns round");
+        lua_pop(L, 1);
+        if (lua_getfield(L, 3, "offset") != LUA_TNIL) shape.points[1] = point(L, -1, "offset");
+        lua_pop(L, 1);
+        if (lua_getfield(L, 3, "alpha") != LUA_TNIL) {
+            shape.alpha = finite(L, -1, "alpha");
+            if (!(shape.alpha >= 0 && shape.alpha <= 1)) luaL_error(L, "alpha is 0 to 1");
+        }
+        lua_pop(L, 1);
+        if (lua_getfield(L, 3, "fade") != LUA_TNIL) {
+            luaL_checktype(L, -1, LUA_TTABLE);
+            const int fade = lua_absindex(L, -1);
+            shape.edge = 18;
+            if (lua_getfield(L, fade, "top") != LUA_TNIL) shape.points[2][0] = finite(L, -1, "fade.top"), shape.fit |= 1;
+            lua_pop(L, 1);
+            if (lua_getfield(L, fade, "bottom") != LUA_TNIL) shape.points[2][1] = finite(L, -1, "fade.bottom"), shape.fit |= 2;
+            lua_pop(L, 1);
+            if (lua_getfield(L, fade, "band") != LUA_TNIL) shape.edge = std::clamp(finite(L, -1, "fade.band"), 1.0f, 2000.0f);
+            lua_pop(L, 1);
+            if (lua_getfield(L, fade, "taller") != LUA_TNIL) shape.points[2][2] = std::clamp(finite(L, -1, "fade.taller"), 0.0f, 100000.0f);
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+        add(L, plugin, std::move(shape));
+        return 0;
+    }
+    // d:glyph(character, style): how one character is drawn in style.font at style.size: its advance and
+    // its drawn box from the text's top left, in the window's pixels, for setting type by a letter's own
+    // shape (a label centred on its capitals, letters set round a circle). nil until the fonts are known.
+    static int glyph(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "overlay", "d:glyph");
+        const auto text = checked_text(L, 2, 8, "a character");
+        if (text.empty()) luaL_argerror(L, 2, "a character");
+        const auto style = style_of(L, 3);
+        std::size_t at = 0;
+        const auto code = plugin_ui::next_code_point(text, at);
+        const float pixels = style.size * plugin_ui::display()[1] / 1080.0f;
+        const auto* own = plugin.font_metrics(style.font); // (none for one of the menus' fonts)
+        const auto found = own ? plugin_ui::glyph(*own, pixels, code) : plugin_ui::glyph(style.font, pixels, code);
+        if (!found) {
+            lua_pushnil(L);
+            return 1;
+        }
+        lua_createtable(L, 0, 5);
+        field_number(L, "advance", found->advance);
+        field_number(L, "left", found->box[0]);
+        field_number(L, "top", found->box[1]);
+        field_number(L, "right", found->box[2]);
+        field_number(L, "bottom", found->box[3]);
+        return 1;
     }
     static int size(lua_State* L) {
         auto& plugin = plugin_of(L);
@@ -356,7 +555,8 @@ struct UiApi {
         const auto text = checked_text(L, 2, 500, "a measured text");
         const auto style = style_of(L, 3);
         const float k = plugin_ui::display()[1] / 1080.0f;
-        const auto size = plugin_ui::measure(style.font, style.size * k, text, style.wrap * k);
+        const auto* own = plugin.font_metrics(style.font); // (none for one of the menus' fonts)
+        const auto size = own ? plugin_ui::measure(*own, style.size * k, text, style.wrap * k) : plugin_ui::measure(style.font, style.size * k, text, style.wrap * k);
         lua_pushvector(L, size[0], size[1], 0);
         return 1;
     }
@@ -521,6 +721,137 @@ struct UiApi {
         lua_pushboolean(L, pressed);
         return 1;
     }
+    // buttons(id, {names}, lit): small buttons side by side, `lit` (a number) shown as the one in use; the
+    // number of the one pressed, or nil.
+    static int buttons(lua_State* L) {
+        auto& plugin = building(L);
+        plugin_ui::Widget widget{plugin_ui::Widget::Kind::buttons, widget_id(L, plugin, 2)};
+        luaL_checktype(L, 3, LUA_TTABLE);
+        const int count = lua_objlen(L, 3);
+        if (count < 1 || count > 32) luaL_argerror(L, 3, "buttons are 1 to 32 names");
+        for (int i = 1; i <= count; ++i) {
+            lua_rawgeti(L, 3, i);
+            widget.choices.push_back(checked_text(L, -1, 40, "a button's name"));
+            lua_pop(L, 1);
+        }
+        const int lit = static_cast<int>(luaL_optinteger(L, 4, 0));
+        widget.chosen = lit >= 1 && lit <= count ? lit : 0;
+        const auto* action = pending(plugin, plugin.pending_, plugin.building_->title, widget.id);
+        plugin.building_->widgets.push_back(std::move(widget));
+        if (action && action->chosen >= 1 && action->chosen <= count) lua_pushinteger(L, action->chosen);
+        else lua_pushnil(L);
+        return 1;
+    }
+    // text(id, label, value, hint): a line to type in; what it holds now (at most 200 characters).
+    static int text_field(lua_State* L) {
+        auto& plugin = building(L);
+        plugin_ui::Widget widget{plugin_ui::Widget::Kind::text, widget_id(L, plugin, 2), checked_text(L, 3, 60, "a text field's label")};
+        widget.input = lua_isnoneornil(L, 4) ? std::string{} : checked_text(L, 4, 200, "a text field's text");
+        if (!lua_isnoneornil(L, 5)) widget.help = checked_text(L, 5, 120, "a text field's hint");
+        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->title, widget.id)) widget.input = action->text.substr(0, 200);
+        const auto now = widget.input;
+        plugin.building_->widgets.push_back(std::move(widget));
+        lua_pushlstring(L, now.data(), now.size());
+        return 1;
+    }
+    // A colour as {r, g, b} or {r = , g = , b = }, each 0 to 1; and pushed back as the named one.
+    static std::array<float, 3> colour_at(lua_State* L, int index) {
+        luaL_checktype(L, index, LUA_TTABLE);
+        std::array<float, 3> colour{};
+        static constexpr const char* names[] = {"r", "g", "b"};
+        for (int i = 0; i < 3; ++i) {
+            lua_getfield(L, index, names[i]);
+            if (lua_isnil(L, -1)) {
+                lua_pop(L, 1);
+                lua_rawgeti(L, index, i + 1);
+            }
+            // A NaN would pass the clamp and reach ImGui's colour picker, which turns it into an int.
+            if (!lua_isnumber(L, -1) || !std::isfinite(lua_tonumber(L, -1))) luaL_argerror(L, index, "a colour is {r, g, b} or {r = , g = , b = }, each 0 to 1");
+            colour[static_cast<std::size_t>(i)] = std::clamp(static_cast<float>(lua_tonumber(L, -1)), 0.0f, 1.0f);
+            lua_pop(L, 1);
+        }
+        return colour;
+    }
+    static void push_colour(lua_State* L, const std::array<float, 3>& colour) {
+        lua_createtable(L, 0, 3);
+        static constexpr const char* names[] = {"r", "g", "b"};
+        for (int i = 0; i < 3; ++i) {
+            lua_pushnumber(L, colour[static_cast<std::size_t>(i)]);
+            lua_setfield(L, -2, names[i]);
+        }
+    }
+    // colour(id, label, colour): a colour to pick; the one picked now, {r = , g = , b = }.
+    static int colour(lua_State* L) {
+        auto& plugin = building(L);
+        plugin_ui::Widget widget{plugin_ui::Widget::Kind::colour, widget_id(L, plugin, 2), checked_text(L, 3, 60, "a colour's label")};
+        widget.colour = colour_at(L, 4);
+        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->title, widget.id))
+            for (std::size_t i = 0; i < 3; ++i) widget.colour[i] = std::clamp(action->colour[i], 0.0f, 1.0f);
+        const auto now = widget.colour;
+        plugin.building_->widgets.push_back(std::move(widget));
+        push_colour(L, now);
+        return 1;
+    }
+    // stepper(id, label, value, min, max, step, format): a number that goes up and down by `step`, held in
+    // its range and on its steps; the value now.
+    static int stepper(lua_State* L) {
+        auto& plugin = building(L);
+        plugin_ui::Widget widget{plugin_ui::Widget::Kind::stepper, widget_id(L, plugin, 2), checked_text(L, 3, 60, "a stepper's label")};
+        widget.minimum = finite(L, 5, "the minimum");
+        widget.maximum = finite(L, 6, "the maximum");
+        if (!(widget.maximum > widget.minimum)) luaL_argerror(L, 6, "the maximum must be above the minimum");
+        widget.step = finite(L, 7, "the step");
+        if (!(widget.step > 0) || widget.step > widget.maximum - widget.minimum) luaL_argerror(L, 7, "a step is above 0 and within the range");
+        widget.value = finite(L, 4, "the value");
+        if (!lua_isnoneornil(L, 8)) {
+            widget.format = slider_format(L, 8);
+            if (const auto at = widget.format.find("%d"); at != std::string::npos) widget.format.replace(at, 2, "%.0f");
+        }
+        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->title, widget.id)) widget.value = action->value;
+        const float steps = std::round((std::clamp(widget.value, widget.minimum, widget.maximum) - widget.minimum) / widget.step);
+        widget.value = std::clamp(widget.minimum + steps * widget.step, widget.minimum, widget.maximum);
+        const float value = widget.value;
+        plugin.building_->widgets.push_back(std::move(widget));
+        lua_pushnumber(L, value);
+        return 1;
+    }
+    // section(id, title, subtitle, open): a card that folds; the widgets after it go in it, until the next
+    // card or section. Whether it is open now (the player opens and folds it): when it is not, the page
+    // may leave its widgets out.
+    static int section(lua_State* L) {
+        auto& plugin = building(L);
+        plugin_ui::Widget widget{plugin_ui::Widget::Kind::section, widget_id(L, plugin, 2), checked_text(L, 3, 60, "a section's title")};
+        if (!lua_isnoneornil(L, 4)) widget.help = checked_text(L, 4, 120, "a section's subtitle");
+        widget.on = lua_isnoneornil(L, 5) ? true : lua_toboolean(L, 5) != 0;
+        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->title, widget.id)) widget.on = action->on;
+        const bool open = widget.on;
+        plugin.building_->widgets.push_back(std::move(widget));
+        lua_pushboolean(L, open);
+        return 1;
+    }
+    // list(id, label, items, chosen, rows): one of a long list (1 to 200 items), `rows` of them in view (3 to
+    // 12, 6 when not given); the chosen one's number, 0 for none.
+    static int list(lua_State* L) {
+        auto& plugin = building(L);
+        plugin_ui::Widget widget{plugin_ui::Widget::Kind::list, widget_id(L, plugin, 2), checked_text(L, 3, 60, "a list's label")};
+        luaL_checktype(L, 4, LUA_TTABLE);
+        const int count = lua_objlen(L, 4);
+        if (count < 1 || count > 200) luaL_argerror(L, 4, "a list has 1 to 200 items");
+        for (int i = 1; i <= count; ++i) {
+            lua_rawgeti(L, 4, i);
+            widget.choices.push_back(checked_text(L, -1, 80, "a list's item"));
+            lua_pop(L, 1);
+        }
+        widget.chosen = static_cast<int>(luaL_optinteger(L, 5, 0));
+        widget.rows = static_cast<int>(luaL_optinteger(L, 6, 6));
+        if (widget.rows < 3 || widget.rows > 12) luaL_argerror(L, 6, "a list shows 3 to 12 rows");
+        if (const auto* action = pending(plugin, plugin.pending_, plugin.building_->title, widget.id)) widget.chosen = action->chosen;
+        widget.chosen = widget.chosen >= 1 && widget.chosen <= count ? widget.chosen : 0;
+        const int chosen = widget.chosen;
+        plugin.building_->widgets.push_back(std::move(widget));
+        lua_pushinteger(L, chosen);
+        return 1;
+    }
     static int toggle(lua_State* L) {
         auto& plugin = building(L);
         plugin_ui::Widget widget{plugin_ui::Widget::Kind::toggle, widget_id(L, plugin, 2), checked_text(L, 3, 60, "a toggle's text")};
@@ -616,16 +947,59 @@ struct UiApi {
         const auto mods = plugin.services_.mods();
         lua_createtable(L, static_cast<int>(mods.size()), 0);
         for (std::size_t i = 0; i < mods.size(); ++i) {
-            lua_createtable(L, 0, 3);
+            lua_createtable(L, 0, 5);
             lua_pushlstring(L, mods[i].folder.data(), mods[i].folder.size());
             lua_setfield(L, -2, "folder");
             lua_pushlstring(L, mods[i].title.data(), mods[i].title.size());
             lua_setfield(L, -2, "title");
             lua_pushboolean(L, mods[i].on);
             lua_setfield(L, -2, "on");
+            // The manifest's own words, left out when it names none. Nothing records when the
+            // folder was first seen, so the list does not invent an install time.
+            if (!mods[i].author.empty()) {
+                lua_pushlstring(L, mods[i].author.data(), mods[i].author.size());
+                lua_setfield(L, -2, "author");
+            }
+            if (!mods[i].version.empty()) {
+                lua_pushlstring(L, mods[i].version.data(), mods[i].version.size());
+                lua_setfield(L, -2, "version");
+            }
             lua_rawseti(L, -2, static_cast<int>(i + 1));
         }
         return 1;
+    }
+    // mods.item_origins(keys): where each key comes from. The second result is false while the
+    // merge or the catalogues are not read yet; every key is "unknown" then, never "game".
+    static int item_origins(lua_State* L) {
+        auto& plugin = plugin_of(L);
+        need(L, plugin, "mods.read", "reskate.mods.item_origins");
+        const auto keys = item_keys(L, 1);
+        const auto found = plugin.services_.game().item_facts(keys);
+        // A short answer is not a catalogue. Treat it as not ready so a missing fact is never a game item.
+        const bool ready = found.ready && found.facts.size() == keys.size();
+        lua_createtable(L, 0, static_cast<int>(keys.size()));
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const Game::ItemFact blank;
+            const auto& fact = ready ? found.facts[i] : blank;
+            // Words from item_sources (Enums.ItemSource): mod, changed, game, unknown.
+            std::string_view source = item_sources[3];
+            if (ready && fact.from_mod && fact.game) source = item_sources[1];
+            else if (ready && fact.from_mod) source = item_sources[0];
+            else if (ready && fact.game) source = item_sources[2];
+            lua_createtable(L, 0, 5);
+            lua_pushlstring(L, source.data(), source.size());
+            lua_setfield(L, -2, "source");
+            if (ready && fact.from_mod)
+                for (const auto& [field, text] : {std::pair{"folder", &fact.folder}, std::pair{"title", &fact.title},
+                                                  std::pair{"author", &fact.author}, std::pair{"version", &fact.version}})
+                    if (!text->empty()) field_text(L, field, *text);
+            lua_pushlstring(L, keys[i].data(), keys[i].size());
+            lua_pushvalue(L, -2);
+            lua_settable(L, -4);
+            lua_pop(L, 1);
+        }
+        lua_pushboolean(L, ready);
+        return 2;
     }
 
     // ---- session.read --------------------------------------------------------------------------
@@ -670,18 +1044,15 @@ struct UiApi {
         auto& plugin = plugin_of(L);
         need(L, plugin, "net.session", "reskate.net.send");
         std::uint64_t to = 0;
-        if (lua_istable(L, 1)) {
-            lua_getfield(L, 1, "id");
-            const std::string id = luaL_checkstring(L, -1);
-            lua_pop(L, 1);
-            if (std::from_chars(id.data(), id.data() + id.size(), to).ec != std::errc{} || !to) luaL_argerror(L, 1, "not a player");
-        } else {
-            const std::string text = luaL_checkstring(L, 1);
-            if (text == "server") {
-                if (plugin.services_.authority()) luaL_argerror(L, 1, "the server copy is the server: send to \"all\" or a player");
-                to = wire::authority;
-            } else if (text != "all" && (std::from_chars(text.data(), text.data() + text.size(), to).ec != std::errc{} || to <= wire::authority))
-                luaL_argerror(L, 1, "send to \"all\", \"server\", a player's id, or a player");
+        const std::string_view word = lua_type(L, 1) == LUA_TSTRING ? lua_tostring(L, 1) : "";
+        if (lua_istable(L, 1)) to = player_id(L, 1, "not a player");
+        else if (word == "server") {
+            if (plugin.services_.authority()) luaL_argerror(L, 1, "the server copy is the server: send to \"all\" or a player");
+            to = wire::authority;
+        } else if (word != "all") {
+            const char* problem = "send to \"all\", \"server\", a player's id, or a player";
+            to = player_id(L, 1, problem);
+            if (to <= wire::authority) luaL_argerror(L, 1, problem);
         }
         std::string payload;
         if (lua_isbuffer(L, 2)) {
@@ -716,14 +1087,15 @@ void UiApi::install(Plugin& plugin, lua_State* L) {
     using F = UiApi;
     push_functions(L, {{"text", F::text}, {"rect", F::rect}, {"line", F::line}, {"circle", F::circle}, {"poly", F::poly},
                        {"world_text", F::world_text}, {"world_line", F::world_line}, {"world_circle", F::world_circle},
-                       {"image", F::image}, {"world_image", F::world_image}, {"game_image", F::game_image}, {"rough_rect", F::rough_rect}, {"scribble", F::scribble}, {"halftone", F::halftone},
-                       {"clip", F::clip}, {"measure", F::measure},
+                       {"image", F::image}, {"world_image", F::world_image}, {"game_image", F::game_image}, {"game_map", F::game_map}, {"rough_rect", F::rough_rect}, {"scribble", F::scribble}, {"halftone", F::halftone},
+                       {"clip", F::clip}, {"measure", F::measure}, {"mark", F::mark}, {"adjust", F::adjust}, {"glyph", F::glyph}, {"mesh", F::mesh},
                        {"gradient", F::gradient}, {"skeleton", F::skeleton}, {"size", F::size}, {"world_to_screen", F::world_to_screen}});
     plugin.draw_table_ = lua_ref(L, -1);
     lua_pop(L, 1);
 
     push_functions(L, {{"heading", F::heading}, {"label", F::label}, {"separator", F::separator}, {"button", F::button},
-                       {"toggle", F::toggle}, {"slider", F::slider}, {"dropdown", F::dropdown}, {"bar", F::bar}, {"card", F::card},
+                       {"toggle", F::toggle}, {"buttons", F::buttons}, {"text", F::text_field}, {"colour", F::colour},
+                       {"color", F::colour}, {"stepper", F::stepper}, {"section", F::section}, {"list", F::list}, {"slider", F::slider}, {"dropdown", F::dropdown}, {"bar", F::bar}, {"card", F::card},
                        {"note", F::note}, {"warn", F::warn}, {"info", F::info}, {"tabs", F::tabs}});
     plugin.ui_table_ = lua_ref(L, -1);
     lua_pop(L, 1);
@@ -731,7 +1103,7 @@ void UiApi::install(Plugin& plugin, lua_State* L) {
     add_functions(L, "ui", {{"toast", F::toast}});
     add_functions(L, "menu", {{"panel", F::panel}, {"page", F::page}});
     add_functions(L, "audio", {{"play_ui", F::play_ui}});
-    add_functions(L, "mods", {{"installed", F::installed}, {"list", F::mods_list}});
+    add_functions(L, "mods", {{"installed", F::installed}, {"list", F::mods_list}, {"item_origins", F::item_origins}});
     add_functions(L, "session", {{"active", F::active}, {"is_dedicated", F::dedicated}, {"players", F::players}, {"me", F::me}, {"host", F::host}});
     add_functions(L, "net", {{"send", F::send}});
 }

@@ -38,12 +38,15 @@ struct NoBailSkater {
     std::uintptr_t base{}, entity{}, core{}, context{}, rig{};
 };
 bool no_bail_skater(NoBailSkater& skater) noexcept;
+// At an admitted local teleport dispatch, set only the captured owner's arrival
+// preference. Unknown/replaced owners or protected board state refuse. The game
+// can retain this preference; this neither restores it nor acknowledges arrival.
+bool prepare_teleport_equipment(const NoBailSkater& expected, bool on_board) noexcept;
 // Every physics step of that skater, whether or not No Bail protects it: No Bail's hook on the
 // skeleton response runs once per step, right after the step's body contacts, and hands it on after
 // its own filtering, so a wipeout it filtered never happened. `seconds` is the step's simulated time.
-// One observer, nullptr for none; it runs on the physics thread.
+// Listeners (add_no_bail_step_listener below) run on the physics thread.
 using NoBailStepObserver = void (*)(const NoBailSkater& skater, float seconds, bool wipeout) noexcept;
-void set_no_bail_step_observer(NoBailStepObserver observer) noexcept;
 // Revert Boost: the local skater's turn over each flight, measured in the physics selector (every
 // physics step) rather than the ~9 Hz client tick, so the start and the end of the turn are not lost.
 // Publish the selector and the skater's transform address from the client tick; it expires if ticks stop.
@@ -197,9 +200,8 @@ struct DarkPopLast {
     unsigned freeze_writes{}, freeze_held{}, freeze_lost{};
 };
 DarkPopLast dark_pop_last() noexcept;
-// Further listeners on the same steps (skater_events.h, launches.h), independent of the observer
-// above so none displaces another. Same thread and timing. Adding one already there, or removing one that is not, does nothing;
-// false when all slots are taken.
+// Listeners on those steps (skater_events.h, launches.h), a slot each so none displaces another.
+// Adding one already there does nothing; false when all slots are taken.
 inline constexpr std::size_t no_bail_step_listener_slots = 4;
 bool add_no_bail_step_listener(NoBailStepObserver listener) noexcept;
 // Any thread: the watched local skater bails at its next physics step, as from a slam of
@@ -208,5 +210,9 @@ bool add_no_bail_step_listener(NoBailStepObserver listener) noexcept;
 // theirs, so the game makes the wipeout itself; while No Bail protects the skater it is dropped like
 // any other. Expires unused after a quarter of a second.
 void no_bail_request_wipeout(float magnitude) noexcept;
-void remove_no_bail_step_listener(NoBailStepObserver listener) noexcept;
+// Asks for the game's skydive: the local skater, falling on foot, is put into the dive the player's
+// own bail begins there. It stands for a quarter of a second from each ask, so it is asked every
+// tick for as long as it is wanted; on its feet, on the board, once the dive has begun or with no
+// watched skater it does nothing. The game ends the dive itself where the body lands.
+void no_bail_request_skydive() noexcept;
 }

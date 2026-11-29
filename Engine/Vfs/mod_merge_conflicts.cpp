@@ -1,5 +1,6 @@
 #include "mod_conflicts.h"
 #include "mod_merge_internal.h"
+#include "Engine/Core/Platform/path_text.h"
 #include "Engine/Resource/ebx_document.h"
 #include "Engine/Resource/ebx_merge.h"
 
@@ -54,26 +55,11 @@ struct Change {
 
 // `count` pieces of work on up to `threads` threads beside this one, taken in turn.
 void in_parallel(std::size_t count, std::size_t threads, bool background, const std::function<void(std::size_t)>& work) {
-    std::atomic<std::size_t> next{0};
-    const auto run = [&] {
-        for (;;) {
-            const auto mine = next.fetch_add(1);
-            if (mine >= count) return;
-            try {
-                work(mine);
-            } catch (const std::exception&) {}   // a part that fails finds nothing: the merge still checks for itself
-        }
-    };
-    std::vector<std::jthread> workers;
-    try {
-        // Threads of their own, not the system's pool (see the superbundles in mod_merge.cpp).
-        for (std::size_t index = 0; index + 1 < count && index < threads; ++index)
-            workers.emplace_back([&] {
-                if (background) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                run();
-            });
-    } catch (const std::system_error&) {} // fewer threads, or none: this one does the rest
-    run();
+    for_each_index(count, threads, background, [&](std::size_t mine) {
+        try {
+            work(mine);
+        } catch (const std::exception&) {}   // a part that fails finds nothing: the merge still checks for itself
+    });
 }
 
 } // namespace
@@ -120,9 +106,9 @@ struct ConflictChecker::State {
     static void read_toc(Toc& toc, const fs::path& path) {
         toc.read = true;
         std::error_code error;
-        if (!fs::is_regular_file(path, error)) return;
+        if (!fs::is_regular_file(long_path(path), error)) return;
         toc.document = fb::read_toc(read_file(path));
-        for (const auto& bundle : toc.document->bundles) toc.bundles.emplace(lower(bundle.name), &bundle);
+        for (const auto& bundle : toc.document->bundles) toc.bundles.emplace(ascii_lower(bundle.name), &bundle);
     }
 };
 
@@ -195,7 +181,7 @@ Rows decide(const Shared& shared, const std::vector<const Mod*>& mods, ConflictC
                     read_asset(*state.store, state.baseRoot, state.baseRoot, *shared.game->listing, shipped->second.second, state.gameRoot));
                 // The combined material grid is worked out separately (mod_merge_grid.cpp), and how an item
                 // looks is content: the higher mod's is kept.
-                if (lower(base.rootType).find("materialgrid") != std::string::npos || content_type(base.rootType)) {
+                if (ascii_lower(base.rootType).find("materialgrid") != std::string::npos || content_type(base.rootType)) {
                     uncombinable = false;
                 } else {
                     std::map<fb::Sha1, fb::ebx::Document> documents;
@@ -210,7 +196,7 @@ Rows decide(const Shared& shared, const std::vector<const Mod*>& mods, ConflictC
                     fb::ebx::MergeSummary summary;
                     (void)fb::ebx::merge_documents(base, edits, &summary);
                     uncombinable = summary.dropped.empty() && !summary.instances && !summary.arrayEntries &&
-                                   (!summary.values || !summary.exact());
+                                   (!summary.changed() || !summary.exact());
                 }
             } catch (const std::exception&) {
                 uncombinable = true;
@@ -266,7 +252,7 @@ std::vector<MergeReport::Conflict> ConflictChecker::check(const std::vector<cons
         std::map<std::string, std::string> spelled;
         for (std::size_t mod = 0; mod < mods.size(); ++mod)
             for (const auto& relative : held[mod]->files.tocs) {
-                auto key = lower(relative);
+                auto key = ascii_lower(relative);
                 spelled.try_emplace(key, relative);
                 shippedBy[std::move(key)].push_back(mod);
             }
@@ -399,12 +385,12 @@ std::string conflict_winner(const Mod& mod) {
 }
 
 bool content_type(std::string_view root_type) {
-    const auto type = lower(root_type);
+    const auto type = ascii_lower(root_type);
     return type.find("appearance") != std::string::npos || type.ends_with("textureasset") || type.ends_with("meshasset");
 }
 
 std::string asset_area(std::string_view asset) {
-    const auto name = lower(asset);
+    const auto name = ascii_lower(asset);
     if (name.find("lua") != std::string::npos) return "scripts";
     if (name.starts_with("gameplay/characters/data/recipe") || name.starts_with("characters/")) return "skater setup";
     static constexpr std::pair<std::string_view, std::string_view> areas[]{

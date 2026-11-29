@@ -1,3 +1,4 @@
+#include "Extension/Rendering/plugin_effects.h"
 #include "runtime_internal.h"
 #include "Extension/Customization/developer_hoodie.h"
 #include "Extension/Customization/developer_board.h"
@@ -8,6 +9,8 @@
 #include "Extension/Multiplayer/Hud/game_ui_state.h"
 #include "Extension/Music/music_inject.h"
 #include "Extension/World/texture_handle_limit.h"
+#include "Extension/World/time_of_day_lighting.h"
+#include "Extension/UI/Overlay/world_shader.h"
 #include "Extension/Assets/native_render_resource_pool.h"
 #include "Engine/Core/Log/logging.h"
 #include "Engine/Core/Profiling/profiler.h"
@@ -16,6 +19,8 @@
 #include "Extension/Settings/replay_drafts.h"
 #include "Engine/Game/World/client_state.h"
 #include "Extension/Plugins/plugin_runtime.h"
+#include "Extension/UI/Overlay/game_map.h"
+#include "Extension/Skater/skater_movement.h"
 #include "Extension/Plugins/plugin_game_runtime.h"
 #include "Engine/Game/World/load_completion.h"
 #include "Extension/ReplayKeyframes/replay_keyframes.h"
@@ -128,8 +133,23 @@ void refresh_interactive_model(std::uintptr_t client, DWORD state, DWORD game_ty
 // - the in-game advertising (billboards served by EA's ad service, with a render pass that
 //   measures how long each was on screen) has nothing to show offline and still costs frame
 //   time: its three switches, the renderer's, the service's and the game's own;
+// Running under Wine on macOS (CrossOver), where hardware_concurrency() includes Efficiency
+// cores under Rosetta 2.
+bool under_macos_wine() noexcept {
+    static const bool macos = []() noexcept {
+        using HostVersion = void(__cdecl*)(const char**, const char**);
+        const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+        const auto host = ntdll ? reinterpret_cast<HostVersion>(GetProcAddress(ntdll, "wine_get_host_version")) : nullptr;
+        const char* sysname{};
+        if (host) host(&sysname, nullptr);
+        return sysname && std::string_view(sysname) == "Darwin";
+    }();
+    return macos;
+}
 // - the world-transform update, which grows with every remote player's entities, is split
-//   over more jobs than Game.cfg's 2.
+//   over more jobs than Game.cfg's 2 (left at 2 under Wine on macOS, where splitting the
+//   synchronous per-frame barrier across half the logical cores schedules barrier jobs onto
+//   Efficiency cores alongside D3DMetal shader threads).
 void apply_performance_settings() {
     static bool applied = false;
     static ULONGLONG next_attempt = 0;
@@ -138,7 +158,8 @@ void apply_performance_settings() {
     if (now < next_attempt) return;
     next_attempt = now + 500;
     try {
-        const auto jobs = std::to_string(std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u));
+        const auto jobs = std::to_string(
+            under_macos_wine() ? 2u : std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u));
         const std::array<std::pair<const char*, std::string>, 13> settings{{
             {"DingoTelemetry.Enable", "0"},
             {"DingoTelemetry.EnablePlayerTickEvents", "0"},
@@ -226,7 +247,8 @@ void apply_local_connection_timeouts() {
 // and an RX 7600). The card's size (size_kb) is only the fallback for a driver that reports no
 // budget.
 namespace mesh_pool {
-constexpr std::uint32_t stock_kb = 532960, most_kb = 3584u * 1024u, most_to_12gb_kb = 2048u * 1024u;
+constexpr std::uint32_t stock_kb = 532960, most_kb = 3584u * 1024u, most_to_12gb_kb = 2048u * 1024u,
+                        most_macos_wine_kb = 1280u * 1024u;
 static_assert((std::uint64_t{most_kb} + 24576u) * 1024u <= 0xffffffffull);
 struct Card { std::uint64_t memory{}; std::string name; LUID luid{}; };
 // The hardware adapter with the most dedicated memory: the one the game renders on (a laptop's
@@ -253,15 +275,23 @@ Card largest_card() {
     factory->Release();
     return card;
 }
-// RESKATE_MESH_POOL_MB: the pool's size for this session in MB, whatever the card (520 to 3584);
-// for finding what size a map that fails needs.
-std::uint32_t override_kb() {
+// A pool size in MB from the environment, in KiB (520 to 3584 MB); 0 when not set.
+std::uint32_t size_from(const wchar_t* variable) {
     wchar_t value[16]{};
-    const auto length = GetEnvironmentVariableW(L"RESKATE_MESH_POOL_MB", value, 16);
+    const auto length = GetEnvironmentVariableW(variable, value, 16);
     if (!length || length >= 16) return 0;
     const auto megabytes = std::wcstoul(value, nullptr, 10);
     return megabytes ? static_cast<std::uint32_t>(std::clamp<std::uint64_t>(std::uint64_t{megabytes} * 1024, stock_kb, most_kb)) : 0;
 }
+// RESKATE_MESH_POOL_MB: the pool's size for this session in MB, whatever the card and the map;
+// for finding what size a map that fails needs.
+std::uint32_t override_kb() { return size_from(L"RESKATE_MESH_POOL_MB"); }
+// RESKATE_MAP_MESH_POOL_MB: the player's size for custom maps, from the launcher (Settings, GAME).
+// The automatic size is at most half the video memory free, which starves a big map on a small
+// card: on a 6 GB RTX 2060 a map with 6.6 GB of meshes got 1438 MB and took 77 s to show the
+// skater, and 15 s with 1600 MB (reported by its maker, 2026-11-16). Nothing checks that the card
+// has room for it. San Van keeps the game's own pool.
+std::uint32_t player_kb() { return size_from(L"RESKATE_MAP_MESH_POOL_MB"); }
 // What Windows lets this process use of the card's own memory now, and what it uses: the budget
 // (DXGI 1.4) and the current usage, in bytes. Nothing when the driver does not say.
 struct Budget { std::uint64_t budget{}, usage{}; };
@@ -429,7 +459,7 @@ std::uint32_t custom_pool_kb(const mesh_pool::Budget& budget, std::uint32_t curr
 // Just before a level load is submitted (the pools are re-created at its start, from the setting):
 // for a custom map, what its meshes need (mesh_pool_map_kb), at most half the video memory free
 // now (or by the card's size when the driver reports no budget); the game's own for any other.
-// RESKATE_MESH_POOL_MB sets it for every load.
+// RESKATE_MESH_POOL_MB sets it for every load, and the launcher's setting for every custom map.
 // Measured here, the map being left still holds its textures and meshes: from one custom map to the
 // next the pool came out smaller each time (1846 MB down to 1253 MB over five maps on an 8 GB
 // RTX 5050), until The Mashup loaded to a black screen (2026-10-17). So a custom map's pool is
@@ -446,12 +476,24 @@ void mesh_pool_for_load(bool custom, std::string_view level) {
     bool short_of_room = false;
     if (!kb && custom) {
         const auto bytes = map_mesh_bytes(level);
-        if (bytes)
+        // Under Wine on macOS (CrossOver / D3DMetal), the adapter's reported dedicated memory
+        // (11.8 GB on a 16 GB Mac) is carved out of unified system RAM alongside macOS, Wine and
+        // the game's own 11 to 12 GB commit; sizing a custom map's pool at 520 MB + 0.5x its
+        // all-LOD mesh bytes (up to 1,280 MB instead of 3,584 MB) gives heavy custom maps more
+        // than double the 520 MB base pool while saving 1.1 to 2.3 GB of unified RAM.
+        const bool macos_wine = under_macos_wine();
+        const auto map_most_kb = macos_wine ? mesh_pool::most_macos_wine_kb : mesh_pool::most_kb;
+        if (bytes) {
+            const auto extra_kb = macos_wine ? (bytes / 2 / 1024) : (bytes * 3 / 2 / 1024);
             mesh_pool_map_kb = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
-                mesh_pool::stock_kb + bytes * 3 / 2 / 1024, mesh_pool::stock_kb, mesh_pool::most_kb));
+                mesh_pool::stock_kb + extra_kb, mesh_pool::stock_kb, map_most_kb));
+        }
         const auto current = mesh_pool_wanted_kb ? mesh_pool_wanted_kb : mesh_pool::stock_kb;
         const auto needs = bytes ? std::format("its meshes {} MB, ", bytes >> 20) : std::string();
-        if (const auto budget = mesh_pool::budget_of(card)) {
+        if (const auto chosen = mesh_pool::player_kb()) {
+            kb = chosen;
+            how = needs + "the size set in the launcher";
+        } else if (const auto budget = mesh_pool::budget_of(card)) {
             kb = custom_pool_kb(*budget, current, short_of_room);
             how = std::format("{}{} MB free of a {} MB budget", needs,
                               (budget->budget - (std::min)(budget->budget, budget->usage)) >> 20, budget->budget >> 20);
@@ -576,6 +618,8 @@ void update_model(std::uintptr_t client, TickState& frame) {
     dingosdk::refresh_named_settings(settings_wanted);
     apply_throwdown_modes();
     apply_performance_settings();
+    dingosdk::time_of_day_lighting::tick(settings_now);
+    dingosdk::world_shader::measure_heights(&dingosdk::local_ground_height); // a world shader's ground heights
     apply_local_connection_timeouts();
     dingosdk::job_spin::apply_default();
     apply_mesh_streaming_pool(state);
@@ -729,8 +773,9 @@ void update_model(std::uintptr_t client, TickState& frame) {
     std::array<std::uint32_t, dingosdk::action_binds.size()> action_combos{};
     const bool vote_open = dingosdk::multiplayer::server_vote_open();
     // The map download's card (map_download.h) is answered with the same two binds, and by a
-    // controller, whose buttons are kept from the game while it asks.
-    const bool map_prompt = dingosdk::map_download::asking();
+    // controller, whose buttons are kept from the game while it asks, or while it shows that the
+    // download failed (either answer puts that away).
+    const bool map_prompt = dingosdk::map_download::asking() || dingosdk::map_download::failure_shown();
     // The vote for the next map comes up the same way (overlay.h: map_vote_asking), when no map is being asked about.
     const bool map_vote = !map_prompt && dingosdk::overlay::map_vote_asking();
     // And a message to say OK to (overlay.h: message_asking), over either; and a question with two
@@ -835,6 +880,8 @@ void update_model(std::uintptr_t client, TickState& frame) {
             if (pressed & (0x0008 | 1u << 21)) dingosdk::overlay::question_pick(false);
             if (pressed & (0x1000 | 1u << 22)) dingosdk::overlay::question_answer(dingosdk::overlay::question_picked());
             else if (pressed & (0x2000 | 1u << 23)) dingosdk::overlay::question_answer(dingosdk::overlay::question_back());
+            // The plugins asked about one after another: LB or Backspace goes to the one before.
+            else if (pressed & (0x0100 | 1u << 24)) dingosdk::overlay::question_step_back();
         }
         question_before = question_up;
         // The vote's popup: left and right move the pick, A votes for it, B closes it.
@@ -1164,6 +1211,15 @@ void update_model(std::uintptr_t client, TickState& frame) {
         DINGO_PROFILE_ZONE("tick/update_model/network objects");
         dingosdk::tick_network_objects();
     }
+    {
+        bool loading{};
+        { std::lock_guard lock(r.mutex); loading = r.requests.loading(); }
+        // Invalidate old-world handles before any plugin callback can use them.
+        // A plugin holding the skater still (reskate.skater.freeze) is noclip underneath, but
+        // it is the plugin's own scene, a vehicle it flies say, and its effects belong in it.
+        dingosdk::effects::tick(r.base, client, !r.observer_failed && !loading && named_context_ready,
+            r.debug_model.noclip && !dingosdk::plugins::plugin_freeze_active(), r.debug_model.park_editor);
+    }
     if (r.observer_failed) return; // Keep the bounded restore/telemetry path available after catalog failure.
     {
         // Every tick, not at the 500 ms customization pace: the item grids follow the highlight.
@@ -1175,8 +1231,12 @@ void update_model(std::uintptr_t client, TickState& frame) {
         // Before the plugins tick, so their owned bodies see this tick's client phase (debug_busy: a
         // level request is loading).
         dingosdk::owned_bodies::tick(r.base, client, named_context_ready && !debug_busy);
+        dingosdk::skater_movement::set_client(client);
         dingosdk::plugins::on_client_tick();
         dingosdk::plugins::tick_plugin_settings();
+        // A teleport a plugin asked for this tick starts this tick (the features' update, every 500 ms,
+        // was all that sent one).
+        dingosdk::send_waiting_teleport();
     }
     if (!has_request && now < r.next_model && state == r.previous_state) return;
     r.next_model = now + 500;
@@ -1186,6 +1246,7 @@ void update_model(std::uintptr_t client, TickState& frame) {
     const auto& current_level = description.lm_level.empty() ? description.level : description.lm_level;
     dingosdk::live_mods::set_current_level(current_level);
     dingosdk::plugins::set_level(current_level);
+    dingosdk::overlay::set_game_map_level(current_level);
     dingosdk::replay_drafts::on_client_tick(r.base, state);
     // A live mod apply hands over the destinations its mods declare. A map
     // being played that is no longer among them (its mod disabled or deleted)
@@ -1275,6 +1336,17 @@ void update_model(std::uintptr_t client, TickState& frame) {
     // graph to identify its family without weakening native-map detection.
     dingosdk::set_local_world_layer_map_hint(
         manifest_custom_active ? dingosdk::WorldMap::bam : dingosdk::WorldMap::none);
+    // (world_layers.h: a custom map may use the layers ReSkate keeps off on the game's own maps.
+    // Any map a mod declares counts, also one the game's level list holds by itself: a level
+    // ported whole registers there, so it is `custom` without being `manifest_only`.)
+    const auto played_custom = description.lm_level.empty() ? catalog.levels.end() :
+        std::find_if(catalog.levels.begin(), catalog.levels.end(), [&](const auto& level) {
+            return level.custom && equals(level.asset, description.lm_level);
+        });
+    dingosdk::world_layers_custom_level.store(played_custom != catalog.levels.end(), std::memory_order_release);
+    // (and what that map says its layers are, for the ones the player left at "default")
+    dingosdk::set_world_layer_map_defaults(
+        played_custom != catalog.levels.end() ? played_custom->world_layers : std::vector<std::pair<std::string, std::string>>{});
     dingosdk::ConsoleActivity activity;
     activity.state = state;
     activity.native_loading_logging = r.native_loading_logging;

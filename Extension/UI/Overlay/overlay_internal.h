@@ -119,6 +119,9 @@ struct State {
     std::atomic<long> look_mouse_x{0}, look_mouse_y{0}, look_wheel_raw{0}, look_wheel_message{0};
     std::atomic<unsigned> raw_mouse_buttons{0}; // physical: 1 left, 2 right, 4 middle
     std::atomic<ULONGLONG> raw_mouse_time{0};
+    // A plugin holds the pointer in the window (read_mouse_look's hold) until this tick count: the
+    // window shows no pointer while it does.
+    std::atomic<ULONGLONG> pointer_held_until{0};
     // The mouse registration in effect has RIDEV_NOLEGACY: Windows does not
     // move the cursor, so the overlay moves it from raw input while it owns it.
     std::atomic<bool> mouse_legacy_blocked{false};
@@ -135,6 +138,10 @@ struct State {
     // keeps it. hub_typing: one of its text boxes has the keyboard, which the overlay takes
     // for that long, as for chat.
     std::atomic<bool> hub_pointer{false}, hub_typing{false};
+    // hub_nav: a plugin's page shows in it (the Mod Manager's PLUGINS tab), drawn with ImGui's own
+    // widgets, so the pad and the arrow keys go to ImGui's navigation for that long: its keys are
+    // kept from one frame to the next, and the pad fed to it, as while the ReSkate menu is open.
+    std::atomic<bool> hub_nav{false};
     // The map download card is asking (map_download_card.cpp): the overlay has the pointer, with
     // its own cursor, so the card's buttons can be clicked whatever is behind it.
     std::atomic<bool> prompt_pointer{false};
@@ -142,6 +149,12 @@ struct State {
     std::atomic<bool> item_search_visible{false}, item_search_focus_requested{false};
     std::atomic<bool> plugin_dialog_visible{false};
     std::atomic<bool> item_search_character_pending{false}, item_search_escape_pending{false};
+    // The pickers' Author, Mod pack, Sort and Show at the top
+    // (item_browser_overlay.cpp). item_filters_visible: V or a click on one has them take the keys
+    // and the pointer until Esc, V or a click elsewhere. item_filters_back counts the Esc presses
+    // they get.
+    std::atomic<bool> item_filters_visible{false}, item_filters_escape_pending{false};
+    std::atomic<unsigned> item_filters_back{0};
     // A plugin's full-screen screen is open (plugin_overlay.cpp): it has the input, as the menu.
     std::atomic<bool> plugin_screen_visible{false};
     std::atomic<bool> input_attached{false};
@@ -191,7 +204,7 @@ struct State {
     // The icon of the mod the highlighted item is from (item_browser_overlay.cpp), in the fourth.
     ComPtr<ID3D12Resource> mod_icon_texture, mod_icon_upload;
     // Plugins' pictures (plugin_images.cpp), from the fifth slot on.
-    std::array<ComPtr<ID3D12Resource>, 16> plugin_textures, plugin_uploads;
+    std::array<ComPtr<ID3D12Resource>, 96> plugin_textures, plugin_uploads; // plugin_image_slots
     // Thunderstore icons for the Mod Manager page (store_icons.cpp), after the screen look's slots.
     std::array<ComPtr<ID3D12Resource>, 64> store_textures, store_uploads; // store_icon_slots
     ComPtr<ID3D12GraphicsCommandList> commands;
@@ -289,12 +302,25 @@ void destroy_graphics();
 bool frame_grab_pending();
 void grab_presented_frame(State& s, ID3D12Resource* buffer);
 void release_frame_grab();
-// The depth probe (depth_probe.cpp, `capture depth`): its hook, installed with the overlay's command
-// list; whether it needs this present; and its turn at it.
-void install_depth_probe(ID3D12GraphicsCommandList* list) noexcept;
+// The depth tap (depth_tap.cpp): its ResourceBarrier hook, installed with the overlay's command
+// list; whether the hook is on; and whether its buffers still want presents.
+using ResourceBarrierFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
+void install_depth_tap(ID3D12GraphicsCommandList* list) noexcept;
+bool depth_barrier_hooked() noexcept;
+bool depth_tap_pending();
+// A 2D, single-sample texture that can be a depth buffer.
+bool depth_capable(const D3D12_RESOURCE_DESC& d);
+// The depth probe (depth_probe.cpp, `capture depth`), in development builds only: its look at each
+// barrier the hook sees; whether it needs this present; and its turn at it.
+#if defined(DINGOSDK_DEV_TOOLS)
+void depth_probe_barrier(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers, ResourceBarrierFn original);
 bool depth_probe_pending();
 void depth_probe_present(State& s, std::uint32_t width, std::uint32_t height);
-// The depth tap (depth_probe.cpp): while a frame grab runs, the game's main depth buffer is copied
+#else
+inline bool depth_probe_pending() { return false; }
+inline void depth_probe_present(State&, std::uint32_t, std::uint32_t) {}
+#endif
+// The depth tap (depth_tap.cpp): while a frame grab runs, the game's main depth buffer is copied
 // every frame. depth_tap_present runs at each present (`wanted`: a grab is running); after the
 // frame's own work is known finished, depth_tap_latest maps the newest copy the GPU has made (or
 // gives null) until depth_tap_done.
@@ -338,6 +364,10 @@ void card_image_uploaded(ImTextureID texture, unsigned serial);
 void card_image_lost();
 // Decodes a PNG to RGBA; with `side`, scaled to a square of that many pixels.
 bool decode_picture(const std::string& png, CardPixels& out, UINT side);
+// Decodes a picture of at most `most_side` pixels a side to RGBA, as it is (a plugin's picture).
+bool decode_picture_within(const std::string& bytes, CardPixels& out, UINT most_side);
+// Decodes a picture to RGBA no wider than `most_width` pixels, its shape kept (a news post's picture).
+bool decode_banner(const std::string& bytes, CardPixels& out, UINT most_width);
 // The menu's map pictures (menu_map_pictures.cpp), the same way, in the SRV heap's third slot.
 bool take_menu_map_pixels(CardPixels& pixels);
 void menu_map_pixels_uploaded(ImTextureID texture, unsigned serial);
@@ -347,9 +377,11 @@ bool take_mod_icon_pixels(CardPixels& pixels);
 // Plugins' pictures (plugin_images.cpp): the SRV heap's slots from plugin_image_first_slot on. A
 // draw asks for a picture by its file (its id once on the GPU, 0 until then); the render thread
 // takes one decoded picture a frame to upload and says where it went.
-inline constexpr UINT plugin_image_first_slot = 4, plugin_image_slots = 16;
+inline constexpr UINT plugin_image_first_slot = 4, plugin_image_slots = 96;
 // Then the screen look's three (screen_look.h): its copy of the frame and the auto-iris's two targets.
 inline constexpr UINT screen_look_slot = plugin_image_first_slot + plugin_image_slots, screen_look_slots = 3;
+// Then a plugin's screen shader's one (screen_shader.h): its copy of the frame.
+inline constexpr UINT screen_shader_slot = screen_look_slot + screen_look_slots, screen_shader_slots = 1;
 ImTextureID plugin_image(const std::string& path, ImVec2& size);
 struct PluginImageUpload {
     std::string path;
@@ -360,10 +392,29 @@ std::optional<PluginImageUpload> take_plugin_image();
 // id 0: it failed; `later`: the slot was busy, so it waits for another frame.
 void plugin_image_uploaded(const std::string& path, int slot, ImTextureID id, bool later = false);
 void plugin_images_lost();
+// A picture made in memory instead of read from a file (the game's map, game_map.cpp), kept and
+// sent to the GPU with the plugins' own under a name no file has; given again, it takes the place
+// of the one before. False when there is no room. plugin_pixels_id: its id once it is on the GPU
+// (0 until then, and when it has been let go), counted as drawn.
+bool plugin_pixels(const std::string& key, CardPixels pixels);
+ImTextureID plugin_pixels_id(const std::string& key);
+// For pictures that are made again and again under new names (a page of glyphs, plugin_fonts.cpp):
+// whether one is still on its way to the GPU (false once it is there, and for one that failed or was
+// let go), and letting one go at once, its slot free for the next picture, rather than when it has
+// been idle for a while.
+bool plugin_pixels_waiting(const std::string& key);
+void plugin_pixels_drop(const std::string& key);
 // Thunderstore packages' icons for the pause menu's Mod Manager page (store_icons.cpp), the same way,
 // by their URL, in the SRV heap's slots from store_icon_first_slot on.
-inline constexpr UINT store_icon_first_slot = screen_look_slot + screen_look_slots, store_icon_slots = 64;
+inline constexpr UINT store_icon_first_slot = screen_shader_slot + screen_shader_slots, store_icon_slots = 64;
 ImTextureID store_icon(const std::string& url);
+// The same, and whether it is still on its way (`loading`: asked for and neither there nor failed),
+// so a page can show it loading rather than as missing.
+ImTextureID store_icon(const std::string& url, bool& loading);
+// A news post's picture from ReSkate's news repository (live_news.h), the same way and in the same
+// slots, kept on disk in %LOCALAPPDATA%\ReSkate\news\pictures and decoded no wider than 1024
+// pixels, its shape kept: `size` is its size in pixels once it is there.
+ImTextureID news_picture(const std::string& url, ImVec2& size);
 // Then a viewmodel's pictures (viewmodel.h): three for each of its at most eight materials.
 inline constexpr UINT viewmodel_first_slot = store_icon_first_slot + store_icon_slots, viewmodel_slots = 24;
 struct StoreIconUpload {
@@ -374,10 +425,16 @@ struct StoreIconUpload {
 std::optional<StoreIconUpload> take_store_icon();
 void store_icon_uploaded(const std::string& url, int slot, ImTextureID id, bool later = false);
 void store_icons_lost();
+// A picture made here rather than fetched (a Steam friend's avatar, hub_page.cpp), through the same
+// slots under a `key` of its own that is not a URL: `make` fills its pixels on one of the workers, or
+// returns false while it cannot yet, and is asked again a few seconds later while it is still drawn.
+using IconMaker = bool (*)(const std::string& key, CardPixels& pixels);
+ImTextureID made_icon(const std::string& key, IconMaker make);
 // Mods being applied with the pause menu closed (hub_page.cpp): whether its card is up, and drawing it.
 bool mod_apply_card_pending();
 void draw_mod_apply_card();
 static_assert(std::tuple_size_v<decltype(State::store_textures)> == store_icon_slots);
+static_assert(std::tuple_size_v<decltype(State::plugin_textures)> == plugin_image_slots);
 void mod_icon_uploaded(ImTextureID texture, unsigned serial);
 void mod_icon_lost();
 // Game debug text (game_text_overlay.cpp): polled every presented frame.
@@ -398,6 +455,10 @@ void draw_perf_window();
 enum class ItemBrowserKey { favorite, filter };
 bool item_browser_pending();
 bool item_browser_open();
+bool item_browser_filters_shown(); // the grid that has the focus is a picker with its filters
+// The game window's mouse moves and left clicks (client pixels) while the game has the mouse: the
+// pickers' filters watch them. Window procedure.
+void item_browser_mouse(UINT message, float x, float y);
 void item_browser_key(ItemBrowserKey key);
 void item_browser_search_cleared(); // Esc in the search box
 void draw_item_browser();
@@ -407,4 +468,18 @@ bool queue_multiplayer_action(const char* action, const std::string& argument, c
 // The pause menu's Multiplayer page (hub_page.cpp): polled every presented frame.
 bool hub_page_pending();
 void draw_hub_page();
+// ReSkate's front page over the game's own HUB tab (hub_home_page.cpp), drawn by draw_hub_page in
+// `a`..`z`. Returns true when Back closed the pause menu from it.
+bool draw_home_page(ImDrawList* draw, float u, ImVec2 a, ImVec2 z, bool input, const Model& model);
+// What the front page opens on ReSkate's other pages (hub_page.cpp): the Multiplayer page's FRIENDS
+// tab, the Mod Manager's UPDATES.
+void show_friends_tab();
+void show_mod_updates();
+// The pause menu's optional parts, on unless the player turned them off (saved with the profile:
+// "HubFrontPage", "ModManagerBackdrop"): ReSkate's front page over the HUB, and skate.'s Store room
+// behind the Mod Manager. Render thread.
+bool hub_front_page_on();
+void set_hub_front_page_on(bool on);
+bool mod_backdrop_on();
+void set_mod_backdrop_on(bool on);
 }

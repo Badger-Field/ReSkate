@@ -8,6 +8,7 @@
 #include "native_db.h"
 #include "Engine/Core/Json/json.h"
 #include "Engine/Game/Build/supported_build.h"
+#include "Engine/Core/Text/ascii.h"
 
 #include <Windows.h>
 #include <shellapi.h>
@@ -31,12 +32,6 @@ namespace fs = std::filesystem;
 
 constexpr char levels_name[] = "reskate-levels.json";
 
-std::string lower(std::string_view text) {
-    std::string result(text);
-    for (auto& ch : result) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
-    return result;
-}
-
 std::string join(const std::vector<std::string>& parts, const char* separator) {
     std::string text;
     for (const auto& part : parts) { if (!text.empty()) text += separator; text += part; }
@@ -49,7 +44,7 @@ std::string join(const std::vector<std::string>& parts, const char* separator) {
 // for an earlier build carries that build's number. Empty when unreadable.
 std::string layout_changelist(const fs::path& path) noexcept {
     try {
-        std::ifstream file(path, std::ios::binary);
+        std::ifstream file(long_path(path), std::ios::binary);
         const std::vector<unsigned char> bytes{std::istreambuf_iterator<char>(file), {}};
         if (bytes.size() <= native_db::envelope_size) return {};
         const auto root = native_db::read(std::span(bytes).subspan(native_db::envelope_size), "layout.toc",
@@ -99,9 +94,9 @@ bool lists_bundle(const fs::path& mod, const std::vector<std::string>& bundles) 
     for (fs::directory_iterator at(mod / L"Win32", error), end; !error && at != end; at.increment(error))
         if (at->is_regular_file(error) && at->path().extension() == L".toc") lists.push_back(at->path());
     for (const auto& list : lists) {
-        std::ifstream file(list, std::ios::binary);
+        std::ifstream file(long_path(list), std::ios::binary);
         if (!file) continue;
-        const auto bytes = lower(std::string{std::istreambuf_iterator<char>(file), {}});
+        const auto bytes = ascii_lower(std::string{std::istreambuf_iterator<char>(file), {}});
         for (const auto& bundle : bundles)
             if (bytes.find(bundle) != std::string::npos) return true;
     }
@@ -116,6 +111,36 @@ fs::path variants_file() {
     if (!size || size >= text.size()) return {};
     return fs::path(std::wstring(text.data(), size)) / L"ReSkate" / L"variants.json";
 }
+// The items left out of each mod (items_left_out), beside the choices of variant for the same reason.
+fs::path items_left_out_file() {
+    const auto variants = variants_file();
+    return variants.empty() ? fs::path{} : variants.parent_path() / L"items-left-out.json";
+}
+// An item's key as a choice keeps it: what the game's item Key holds, in small letters.
+bool item_key_text(std::string_view key) {
+    return !key.empty() && key.size() <= 256 &&
+           std::all_of(key.begin(), key.end(), [](char c) { return c > ' ' && c < 0x7f && !(c >= 'A' && c <= 'Z'); });
+}
+std::mutex items_left_out_mutex;
+ItemsLeftOut read_items_left_out() {
+    ItemsLeftOut out;
+    const auto path = items_left_out_file();
+    std::error_code error;
+    if (path.empty() || !fs::is_regular_file(path, error)) return out;
+    std::ifstream file(path, std::ios::binary);
+    const std::string text{std::istreambuf_iterator<char>(file), {}};
+    const auto root = Json::parse(text, {8u << 20, 4, 1u << 20});
+    if (!root.is_object()) return out;
+    for (const auto& [mod, keys] : root.items()) {
+        if (!keys.is_array()) continue;
+        std::set<std::string> chosen;
+        for (const auto& key : keys)
+            if (key.is_string())
+                if (auto text_ = ascii_lower(key.string()); item_key_text(text_)) chosen.insert(std::move(text_));
+        if (!chosen.empty()) out[ascii_lower(mod)] = std::move(chosen);
+    }
+    return out;
+}
 // A variant's name is its folder's: letters, digits, '_' and '-', in small letters.
 bool variant_name(std::string_view name) {
     return !name.empty() && name.size() <= maximum_mod_name &&
@@ -128,7 +153,7 @@ std::vector<std::pair<std::string, fs::path>> variants_inside(const Mod& mod) {
     std::error_code error;
     for (fs::directory_iterator at(mod.directory / mod.variants->folder, error), end; !error && at != end; at.increment(error)) {
         if (!at->is_directory(error) || !fs::is_regular_file(at->path() / L"layout.toc", error)) continue;
-        auto name = lower(path_utf8(at->path().filename()));
+        auto name = ascii_lower(path_utf8(at->path().filename()));
         if (variant_name(name)) found.emplace_back(std::move(name), at->path());
     }
     const auto& order = mod.variants->order;
@@ -160,7 +185,7 @@ VariantMap read_choices() {
     const auto root = Json::parse(text, {64 * 1024, 4, 1024});
     if (!root.is_object()) return out;
     for (const auto& [mod, variant] : root.items())
-        if (variant.is_string() && variant_name(lower(variant.string()))) out[lower(mod)] = lower(variant.string());
+        if (variant.is_string() && variant_name(ascii_lower(variant.string()))) out[ascii_lower(mod)] = ascii_lower(variant.string());
     return out;
 }
 
@@ -169,7 +194,7 @@ VariantMap read_choices() {
 std::string variant_of(std::string_view mod) {
     const auto mark = mod.rfind('#');
     if (mark == std::string_view::npos) return {};
-    auto name = lower(mod.substr(mark + 1));
+    auto name = ascii_lower(mod.substr(mark + 1));
     return variant_name(name) ? name : std::string{};
 }
 std::string variant_owner(std::string_view mod) {
@@ -185,7 +210,7 @@ std::vector<std::string> installed_variants(const Mod& mod) {
 }
 std::filesystem::path variant_folder(const Mod& mod, std::string_view variant) {
     try {
-        const auto wanted = lower(variant);
+        const auto wanted = ascii_lower(variant);
         for (auto& one : variants_inside(mod))
             if (one.first == wanted) return std::move(one.second);
     } catch (...) {}
@@ -201,7 +226,7 @@ std::string chosen_variant(std::string_view mod) noexcept {
                 chosen_variants.emplace(); // an unreadable file chooses nothing
             }
         }
-        const auto found = chosen_variants->find(lower(mod));
+        const auto found = chosen_variants->find(ascii_lower(mod));
         return found == chosen_variants->end() ? std::string{} : found->second;
     } catch (...) {
         return {};
@@ -209,14 +234,14 @@ std::string chosen_variant(std::string_view mod) noexcept {
 }
 bool save_variant(std::string_view mod, std::string_view variant) noexcept {
     try {
-        const auto name = lower(variant);
+        const auto name = ascii_lower(variant);
         if (mod.empty() || !variant_name(name)) return false;
         const auto path = variants_file();
         if (path.empty()) return false;
         (void)chosen_variant(mod); // read the file once, so its other choices are kept
         std::lock_guard lock(variants_mutex);
         auto choices = *chosen_variants;
-        choices[lower(mod)] = name;
+        choices[ascii_lower(mod)] = name;
         auto root = Json::object();
         for (const auto& [owner, chosen] : choices) root[owner] = chosen;
         std::error_code error;
@@ -230,11 +255,70 @@ bool save_variant(std::string_view mod, std::string_view variant) noexcept {
         return false;
     }
 }
+ItemsLeftOut items_left_out() noexcept {
+    try {
+        std::lock_guard lock(items_left_out_mutex);
+        return read_items_left_out();
+    } catch (...) {
+        return {};   // an unreadable file leaves nothing out
+    }
+}
+std::set<std::string> items_left_out(std::string_view mod) noexcept {
+    try {
+        auto all = items_left_out();
+        const auto found = all.find(ascii_lower(mod));
+        return found == all.end() ? std::set<std::string>{} : std::move(found->second);
+    } catch (...) {
+        return {};
+    }
+}
+bool save_items_left_out(std::string_view mod, const std::set<std::string>& keys) noexcept {
+    try {
+        if (mod.empty()) return false;
+        const auto path = items_left_out_file();
+        if (path.empty()) return false;
+        std::lock_guard lock(items_left_out_mutex);
+        ItemsLeftOut all;
+        try {
+            all = read_items_left_out();
+        } catch (...) {}   // an unreadable file is written again with this choice alone
+        std::set<std::string> chosen;
+        for (const auto& key : keys)
+            if (auto text = ascii_lower(key); item_key_text(text)) chosen.insert(std::move(text));
+        if (chosen.empty()) all.erase(ascii_lower(mod));
+        else all[ascii_lower(mod)] = std::move(chosen);
+        auto root = Json::object();
+        for (const auto& [owner, left] : all) {
+            auto list = Json::array();
+            for (const auto& key : left) list.push_back(key);
+            root[owner] = std::move(list);
+        }
+        std::error_code error;
+        fs::create_directories(path.parent_path(), error);
+        // Whole or not at all: the game reads it as it starts, whatever the launcher is doing.
+        auto fresh = path;
+        fresh += L".new";
+        {
+            std::ofstream file(fresh, std::ios::binary | std::ios::trunc);
+            file << root.dump(1) << '\n';
+            file.flush();
+            if (!file) return false;
+        }
+        fs::rename(fresh, path, error);
+        if (error) {
+            fs::remove(fresh, error);
+            return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
 std::string variant_in_play(std::string_view mod) noexcept {
     try {
         const auto look = [&](const VariantMap& in_play) {
             for (const auto& [owner, variant] : in_play)
-                if (lower(owner) == lower(mod)) return variant;
+                if (ascii_lower(owner) == ascii_lower(mod)) return variant;
             return std::string{};
         };
         {
@@ -476,7 +560,7 @@ Catalog load_catalog(const std::filesystem::path& data_root, const MergeObserver
             result.mods.push_back(std::move(entry.mod));
         }
         std::sort(result.disabled.begin(), result.disabled.end(),
-            [](const std::string& a, const std::string& b) { return lower(a) < lower(b); });
+            [](const std::string& a, const std::string& b) { return ascii_lower(a) < ascii_lower(b); });
         // Mods built for another Skate.exe (or not stamped with one) never load until they are
         // updated, enabled or not (a disabled mod's layout is merged too). They are checked on every
         // launch, so they never enter the exclusions file.
@@ -568,6 +652,16 @@ Catalog load_catalog(const std::filesystem::path& data_root, const MergeObserver
             result.notes.push_back("Disabled mod " + result.inactive[i].name + " is left out of the patch too: it was made for game build " +
                                    build + ", the installed game is " + game_build);
             result.inactive.erase(result.inactive.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+        // The items the player left out of each mod; a variant takes its mod's.
+        if (const auto chosen = items_left_out(); !chosen.empty()) {
+            const auto apply = [&](Mod& mod) {
+                const auto owner = variant_owner(mod.name);
+                if (const auto found = chosen.find(ascii_lower(owner.empty() ? mod.name : owner)); found != chosen.end())
+                    mod.items_off = found->second;
+            };
+            for (auto& mod : result.mods) apply(mod);
+            for (auto& mod : result.inactive) apply(mod);
         }
         // Any Mods folder gets a patch, even an empty one or one of disabled
         // mods only: a mod enabled or dropped in while the game runs needs it
@@ -725,10 +819,10 @@ std::vector<std::filesystem::path> level_manifest_paths(const Catalog& catalog) 
 
 const Mod* mod_registering(const Catalog& catalog, std::string_view destination) noexcept {
     try {
-        const auto haystack = lower(destination);
+        const auto haystack = ascii_lower(destination);
         for (const auto& mod : catalog.mods)
             for (const auto& level : mod.levels)
-                if (!level.empty() && haystack.find(lower(level)) != std::string::npos) return &mod;
+                if (!level.empty() && haystack.find(ascii_lower(level)) != std::string::npos) return &mod;
     } catch (...) {}
     return nullptr;
 }

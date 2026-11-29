@@ -109,6 +109,10 @@ struct Mod {
     std::map<std::string, std::set<std::string>, std::less<>> variant_projection;
     std::map<std::string, std::string, std::less<>> variant_targets;
     std::set<std::string> variant_authority;
+    // The items the player left out of this mod (mod_catalog.h items_left_out), by their lower-case
+    // keys. The merge does not merge them or what only they use, as if the mod had been built
+    // without them (mod_merge_overrides.cpp leave_out). Set by the catalogue.
+    std::set<std::string> items_off;
     // From .reskate-studio-patch: whether the mod has one, and the Skate.exe SHA-256 it records.
     bool studio_marker{};
     std::string skate_sha256;
@@ -202,9 +206,6 @@ Mod describe_mod(const std::filesystem::path& directory, std::string name, std::
 // Throws with a readable message on failure.
 void save_mod_order(const std::filesystem::path& mods_root, const std::vector<ModEntry>& entries);
 
-// Whether mods.json lists the mod folder `name` switched off. A folder it does not list loads.
-// Reads mods.json alone, not the mods. Never throws: false when it cannot be read.
-bool mod_disabled(const std::filesystem::path& mods_root, std::string_view name) noexcept;
 // Switches the mod folder `name` on or off in mods.json, every other row as it was; one it does
 // not list yet is added at its end, the bottom of the load order. False when mods.json could not
 // be read (malformed: left for the player to see) or written. Never throws.

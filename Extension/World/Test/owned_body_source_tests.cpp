@@ -1,5 +1,6 @@
 // Includes the actual owned_bodies.cpp translation unit. Wall time is substituted and
-// named native ABI stand-ins read constructed arrays or return a counted query.
+// named native ABI stand-ins read constructed arrays or return a counted query; the
+// re-activation cases (body_reuse_source_fixture.inc) record setters that write them.
 // The actual Service/Slot/Clock, capture/observe/query implementation,
 // memory::peek and SRW locks execute below; no retail native code executes.
 #include <Windows.h>
@@ -905,11 +906,11 @@ void deferred_initialization_stays_outside_create_and_service_lock() {
     check(!create(owner, definition, out).empty() && !service.initialization_requested, "multiplayer queued producer preparation");
     test_facts::multiplayer_active = false;
     SetLastError(0x1234);
-    check(create(owner, definition, out) == "waiting for a fresh qualified 60 Hz physics step" && !out.generation &&
+    check(create(owner, definition, out) == "body_preallocation_unavailable" && !out.generation &&
         service.initialization_requested && !service.hook_attempted && test_facts::forbidden_links == 0 && no_allocation(),
         "cold create initialized hooks or reserved a body rather than only requesting setup");
     check(GetLastError() == 0x1234, "cold preparation request changed LastError");
-    check(create(owner + 1, definition, out) == "waiting for a fresh qualified 60 Hz physics step" &&
+    check(create(owner + 1, definition, out) == "body_preallocation_unavailable" &&
         service.initialization_requested && test_facts::forbidden_links == 0 && no_allocation(),
         "a second generic preparation request performed native work");
     tick(f.base, f.client, false);
@@ -917,7 +918,7 @@ void deferred_initialization_stays_outside_create_and_service_lock() {
         "ineligible tick retained or executed a stale preparation request");
     tick(f.base, f.client, true);
     check(!service.hook_attempted && test_facts::forbidden_links == 0, "eligibility restoration automatically prepared without a new request");
-    check(create(owner, definition, out) == "waiting for a fresh qualified 60 Hz physics step", "fresh explicit preparation request refused");
+    check(create(owner, definition, out) == "body_preallocation_unavailable", "fresh explicit preparation request refused");
     test_facts::inspect_initializer_lock = true;
     test_facts::initializer_unlocked = false;
     test_facts::initializer_elapsed = 251;
@@ -944,12 +945,347 @@ void deferred_initialization_stays_outside_create_and_service_lock() {
     clock_feed.serial = 0;
     clock_feed.sequence = 0;
     tick(f.base, f.client, true);
-    check(create(owner, definition, out) == "waiting for a fresh qualified 60 Hz physics step" && no_allocation() &&
+    check(create(owner, definition, out) == "body_preallocation_unavailable" && no_allocation() &&
         !service.initialization_requested && test_facts::mutations == 0,
         "constructed producer readiness bypassed the original fresh clock or allocated automatically");
 }
 
+// A refused submit names a lost clock and a stale epoch with fixed codes, and neither
+// refusal assigns a sequence, touches the mailbox or reaches a native setter.
+void submit_refusal_codes_preserve_command_state() {
+    Fixture f;
+    Sample issued_sample;
+    check(read(owner, f.handle, issued_sample).empty(), "submit fixture could not publish its first sample");
+    // The fixture seeds an applied receipt. This case starts with an empty inbox.
+    f.slot().mailbox = {};
+    const auto saved_command_sequence = service.command_sequence;
+    service.command_sequence = 42;
+    const auto native_mutations_before = test_facts::mutations.load();
+    Command request_command{};
+    request_command.epoch = issued_sample.epoch;
+    request_command.force = {1, 0, 0};
+    const auto check_refusal = [&](std::uint64_t requested_owner, const char* expected) {
+        std::array<unsigned char, sizeof(Mailbox)> mailbox_before{};
+        std::memcpy(mailbox_before.data(), &f.slot().mailbox, mailbox_before.size());
+        const auto latest_before = f.slot().latest;
+        const auto sequence_before = service.command_sequence;
+        std::uint64_t assigned_sequence = 999;
+        SetLastError(0x1234);
+        const auto refusal = submit(requested_owner, f.handle, request_command, assigned_sequence);
+        const auto last_error_after = GetLastError();
+        const auto wrong = std::string("submit did not return ") + expected + "; it returned " + refusal;
+        check(refusal == expected, wrong.c_str());
+        check(assigned_sequence == 0, "refused submit published a sequence");
+        check(service.command_sequence == sequence_before, "refused submit spent a global command sequence");
+        // The byte comparison also covers an applied receipt awaiting acknowledgement.
+        check(std::memcmp(mailbox_before.data(), &f.slot().mailbox, mailbox_before.size()) == 0,
+            "refused submit changed the mailbox");
+        check(body_query::same_sample(f.slot().latest, latest_before), "refused submit changed the latest issued sample");
+        check(test_facts::mutations.load() == native_mutations_before, "refused submit reached a native setter");
+        check(last_error_after == 0x1234, "refused submit changed LastError");
+    };
+    // A feed sequence past its published serial is a step that never published: no clock.
+    const auto feed_sequence_before = clock_feed.sequence.load();
+    clock_feed.sequence = feed_sequence_before + 1;
+    check_refusal(owner + 1, "body owner or generation changed");
+    check_refusal(owner, "body_clock_unavailable");
+    clock_feed.sequence = feed_sequence_before;
+    f.step(); // The actual feed moves on without another body read.
+    check_refusal(owner, "body_epoch_expired");
+    Sample newer_sample;
+    check(read(owner, f.handle, newer_sample).empty() && newer_sample.epoch.serial > issued_sample.epoch.serial,
+        "submit fixture could not publish its later sample");
+    // A newer read makes the earlier epoch stale even though the clock matches the latest sample.
+    check_refusal(owner, "body_epoch_expired");
+    request_command.epoch = newer_sample.epoch;
+    std::uint64_t accepted_sequence = 0;
+    SetLastError(0x5678);
+    const auto accepted = submit(owner, f.handle, request_command, accepted_sequence);
+    const auto accepted_last_error = GetLastError();
+    check(accepted.empty() && accepted_sequence == 43 && service.command_sequence == 43,
+        "current measured command was refused");
+    check(f.slot().mailbox.pending && f.slot().mailbox.count == 1 && f.slot().mailbox.command.epoch == newer_sample.epoch,
+        "accepted command did not reserve exactly one measured packet");
+    check(test_facts::mutations.load() == native_mutations_before, "submit applied native effects instead of only queuing");
+    check(accepted_last_error == 0x5678, "accepted submit changed LastError");
+    // Only the producer's outcome is constructed; the actual receipt() must read the
+    // successor. No native setter or producer wrapper runs in this fixture.
+    f.step();
+    Epoch produced_epoch{};
+    Command consumed{};
+    check(command_clock(f.slot(), produced_epoch) &&
+        f.slot().mailbox.consume(produced_epoch, test_clock::now.load(), consumed) &&
+        f.slot().mailbox.finish(true, true, true), "could not construct the applied command receipt");
+    check(f.slot().mailbox.needs_successor(), "constructed receipt already had a successor");
+    f.step();
+    Receipt completed{};
+    check(receipt(owner, f.handle, accepted_sequence, completed).empty() &&
+        completed.outcome == Outcome::applied && completed.successor_available &&
+        completed.successor.epoch.serial > produced_epoch.serial && completed.successor.epoch.time > produced_epoch.time &&
+        body_query::same_sample(f.slot().latest, completed.successor),
+        "receipt did not publish its separately measured successor");
+    Epoch current_after_receipt{};
+    check(command_clock(f.slot(), current_after_receipt) && current_after_receipt == f.slot().latest.epoch,
+        "this case needs the clock to match the sample the receipt published");
+    // The receipt's successor makes the earlier epoch stale too, before and after acknowledgement.
+    check_refusal(owner, "body_epoch_expired");
+    check(acknowledge(owner, f.handle, accepted_sequence).empty(), "completed receipt could not be acknowledged");
+    check_refusal(owner, "body_epoch_expired");
+    // With a current epoch, a bad packet keeps the mailbox's own refusal.
+    request_command.epoch = completed.successor.epoch;
+    request_command.force = {40001, 0, 0};
+    check_refusal(owner, "body command invalid, repeated, stopped, pending or receipt ring full");
+    request_command.force = {1, 0, 0};
+    check(submit(owner, f.handle, request_command, accepted_sequence).empty() && accepted_sequence == 44 &&
+        service.command_sequence == 44 && f.slot().mailbox.pending && f.slot().mailbox.count == 1 &&
+        f.slot().mailbox.command.epoch == completed.successor.epoch,
+        "the successor's command did not reserve exactly one packet after acknowledgement");
+    check(test_facts::mutations.load() == native_mutations_before, "the successor path reached a native setter");
+    service.command_sequence = saved_command_sequence;
+}
+
+// The half-rate order through the service: the clock moves on and the tick reads the next
+// sample before any synchronizer call has taken the command for the sample before it. The
+// service queues that next step's command behind the pending one, refuses a third, and its
+// receipt path expires each by its own deadline. No producer wrapper runs in this fixture; the
+// TwoPending cases below drive the actual produce().
+void the_next_steps_command_queues_behind_a_pending_one_in_the_service() {
+    Fixture f;
+    Sample first_sample;
+    check(read(owner, f.handle, first_sample).empty(), "two-pending fixture could not publish its first sample");
+    f.slot().mailbox = {};
+    const auto saved_command_sequence = service.command_sequence;
+    service.command_sequence = 42;
+    Command command{};
+    command.epoch = first_sample.epoch;
+    command.force = {1, 0, 0};
+    std::uint64_t first{}, second{}, third{999};
+    check(submit(owner, f.handle, command, first).empty() && first == 43, "the first command was refused");
+    test_clock::now = 10016;
+    f.step();
+    Sample next_sample;
+    check(read(owner, f.handle, next_sample).empty() && next_sample.epoch.serial == first_sample.epoch.serial + 1,
+        "two-pending fixture could not publish the next step's sample");
+    command.epoch = next_sample.epoch;
+    const auto queued_behind = submit(owner, f.handle, command, second);
+    check(queued_behind.empty() && second == 44 && service.command_sequence == 44 && f.slot().mailbox.count == 2 &&
+        f.slot().mailbox.pending && f.slot().mailbox.command.epoch == first_sample.epoch,
+        ("the next step's command was refused behind a pending one: " + queued_behind).c_str());
+    Receipt head{}, behind{};
+    check(receipt(owner, f.handle, first, head).empty() && head.outcome == Outcome::queued &&
+        receipt(owner, f.handle, second, behind).empty() && behind.outcome == Outcome::queued &&
+        behind.requested == next_sample.epoch, "two pending commands did not each have a queued receipt");
+    check(submit(owner, f.handle, command, third) == "body command invalid, repeated, stopped, pending or receipt ring full" &&
+        third == 0 && service.command_sequence == 44 && f.slot().mailbox.count == 2, "a third pending command was queued or spent a sequence");
+    // The first's deadline is 100 ms after its submit at 10000, the second's after 10016.
+    test_clock::now = 10100;
+    check(receipt(owner, f.handle, first, head).empty() && head.outcome == Outcome::expired &&
+        receipt(owner, f.handle, second, behind).empty() && behind.outcome == Outcome::queued && f.slot().mailbox.pending &&
+        f.slot().mailbox.command.epoch == next_sample.epoch, "the first command's deadline did not expire it alone");
+    test_clock::now = 10116;
+    check(receipt(owner, f.handle, second, behind).empty() && behind.outcome == Outcome::expired && !f.slot().mailbox.pending &&
+        !f.slot().mailbox.failed && f.slot().mailbox.count == 2, "the second command did not expire on its own deadline");
+    check(acknowledge(owner, f.handle, first).empty() && acknowledge(owner, f.handle, second).empty() && !f.slot().mailbox.count,
+        "two expired commands could not be acknowledged in order");
+    service.command_sequence = saved_command_sequence;
+}
+
 #include "body_prepare_source_fixture.inc"
+#include "body_reuse_source_fixture.inc"
+
+// Two pending commands through the actual produce(), the synchronizer hook's body, with the
+// reuse fixture's recording setters standing in for the native force and torque calls. The
+// first command is submitted at 10000 for the seeded step N; the clock then moves to N+1 at
+// second_at and the second is submitted for N+1 behind it, before any call has taken the first:
+// the half-rate order. Receipt rows are read from the mailbox itself, because the service's
+// receipt() expires commands on its own and these cases are about what produce() does.
+struct TwoPending {
+    ReuseFixture f;
+    Sample first_sample, next_sample;
+    std::uint64_t first{}, second{};
+    NativeHandle incoming{};
+    std::uintptr_t wrapper{};
+    explicit TwoPending(ULONGLONG second_at = 10016) {
+        // The seeded receipt's sequence is the fixture's own, ahead of the service's counter.
+        f.slot().mailbox = {};
+        check(read(owner, f.handle, first_sample).empty(), "two-pending producer fixture could not publish its first sample");
+        Command command;
+        command.epoch = first_sample.epoch;
+        command.force = {0, 10, 0};
+        command.torque = {1, 0, 0};
+        check(submit(owner, f.handle, command, first).empty(), "the first command was refused");
+        incoming = f.slot().body;
+        wrapper = f.slot().anchor.wrappers[0];
+        reuse_native.calls.clear();
+        produce(&incoming, wrapper);
+        check(reuse_native.calls.empty() && f.slot().mailbox.pending, "a command was produced while the clock read its own epoch");
+        test_clock::now = second_at;
+        f.step();
+        check(read(owner, f.handle, next_sample).empty() && next_sample.epoch.serial == first_sample.epoch.serial + 1,
+            "two-pending producer fixture could not publish the next step's sample");
+        command.epoch = next_sample.epoch;
+        command.force = {0, 20, 0};
+        command.torque = {2, 0, 0};
+        const auto why = submit(owner, f.handle, command, second);
+        check(why.empty() && f.slot().mailbox.pending && f.slot().mailbox.next_pending,
+            ("the next step's command was refused behind a pending one: " + why).c_str());
+    }
+    Receipt row(std::uint64_t sequence) {
+        Receipt out;
+        check(f.slot().mailbox.find(sequence, out), "a command's receipt row is gone");
+        return out;
+    }
+    // What the last force and torque setters wrote for the body.
+    V4 force() { return load<V4>(f.pending_force + body_index * sizeof(V4)); }
+    V4 torque() { return load<V4>(f.pending_torque + body_index * sizeof(V4)); }
+    void call() { produce(&incoming, wrapper); }
+};
+
+// The first listed call that reads N+1 applies the first command and only it. Further calls in
+// that step leave the second waiting, and the first call that reads N+2 applies the second.
+void the_producer_applies_two_pending_commands_each_in_its_own_step() {
+    TwoPending t;
+    auto& s = t.f.slot();
+    t.call();
+    check_calls({"force 3", "torque 3"}, "the call that read N+1 did not apply one force and torque pair");
+    check(t.force() == V4{0, 10, 0, 0} && t.torque() == V4{1, 0, 0, 0}, "the call that read N+1 applied something other than the first command");
+    auto a = t.row(t.first), b = t.row(t.second);
+    check(a.outcome == Outcome::applied && a.produced == t.next_sample.epoch && a.force_attempted && a.torque_attempted,
+        "the first command's receipt is not that of a command applied at N+1");
+    check(b.outcome == Outcome::queued && b.requested == t.next_sample.epoch && b.produced == Epoch{} && s.mailbox.pending &&
+        !s.mailbox.next_pending && !s.mailbox.producing && s.mailbox.command.epoch == t.next_sample.epoch,
+        "the second command did not become the pending one with its own queued receipt");
+    t.call();
+    t.call();
+    check_calls({"force 3", "torque 3"}, "the second command was applied in the first command's step");
+    check(t.row(t.second).outcome == Outcome::queued && s.mailbox.pending, "the second command did not wait at its own epoch");
+    test_clock::now = 10033;
+    t.f.step();
+    t.call();
+    t.call();
+    check_calls({"force 3", "torque 3", "force 3", "torque 3"}, "the call that read N+2 did not apply the second command once");
+    check(t.force() == V4{0, 20, 0, 0} && t.torque() == V4{2, 0, 0, 0}, "the call that read N+2 applied something other than the second command");
+    Sample after;
+    check(read(owner, t.f.handle, after).empty() && after.epoch.serial == t.next_sample.epoch.serial + 1,
+        "the step after the second command could not be read");
+    b = t.row(t.second);
+    check(b.outcome == Outcome::applied && b.produced == after.epoch && b.force_attempted && b.torque_attempted && !s.mailbox.pending &&
+        !s.mailbox.failed && s.active && !s.quarantined && !s.reuse_barred, "the second command's receipt is not that of a command applied at N+2");
+    // The ride goes on: the first result is acknowledged and the next sample is commanded.
+    Receipt done;
+    check(receipt(owner, t.f.handle, t.first, done).empty() && done.outcome == Outcome::applied && done.successor_available &&
+        acknowledge(owner, t.f.handle, t.first).empty(), "the first command's result could not be read and acknowledged");
+    Command command;
+    command.epoch = after.epoch;
+    std::uint64_t third{};
+    check(submit(owner, t.f.handle, command, third).empty() && third == t.second + 1, "the ride could not go on after two commands");
+}
+
+// A native setter that faults on the first command stops the second too: it is rejected, the
+// body is quarantined, and no setter runs when the second's own step comes.
+void a_faulting_setter_on_the_first_pending_command_rejects_the_second() {
+    struct Case { const char* fault; bool torque_attempted; std::vector<std::string> calls; };
+    const Case variants[] = {{"force 3", false, {"force 3"}}, {"torque 3", true, {"force 3", "torque 3"}}};
+    for (const auto& c : variants) {
+        TwoPending t;
+        auto& s = t.f.slot();
+        reuse_native.fail_on = c.fault;
+        t.call();
+        const auto a = t.row(t.first), b = t.row(t.second);
+        check_case(a.outcome == Outcome::partial && a.produced == t.next_sample.epoch && a.force_attempted &&
+            a.torque_attempted == c.torque_attempted, c.fault, "the faulted command's receipt does not say what was attempted");
+        check_case(b.outcome == Outcome::rejected && b.produced == Epoch{} && !b.force_attempted && !b.torque_attempted, c.fault,
+            "a failed setter on the first command left the second alive");
+        check_case(s.quarantined && s.reuse_barred && !s.active && s.mailbox.failed && !s.mailbox.pending && !s.mailbox.next_pending &&
+            !s.mailbox.producing, c.fault, "a failed setter did not quarantine the body and stop its inbox");
+        test_clock::now = 10033;
+        t.f.step();
+        t.call();
+        t.call();
+        check_calls(c.calls, "a setter ran after the failure");
+        Receipt told;
+        check_case(receipt(owner, t.f.handle, t.second, told).empty() && told.outcome == Outcome::rejected && told.quarantined, c.fault,
+            "the second command's rejection is not what its receipt reports");
+        Command command;
+        command.epoch = t.next_sample.epoch;
+        ++command.epoch.serial;
+        command.epoch.time += command.epoch.seconds;
+        std::uint64_t third{};
+        check_case(!submit(owner, t.f.handle, command, third).empty() && !third, c.fault, "a quarantined body took another command");
+    }
+}
+
+// produce() expires each pending command by its own deadline before anything else: on any
+// wrapper, with no clock reading, and without going on to checks that cost the body. The first
+// command's deadline is 10100 here and the second's 10150.
+void the_producer_expires_each_pending_command_by_its_own_deadline() {
+    {
+        // A synchronizer call on a wrapper that is not listed takes no clock reading. It still
+        // expires the first command at its deadline, and leaves the second for its own step.
+        TwoPending t(10050);
+        auto& s = t.f.slot();
+        const std::uintptr_t unlisted = 1;
+        check(std::find(s.anchor.wrappers.begin(), s.anchor.wrappers.end(), unlisted) == s.anchor.wrappers.end(), "this case needs an unlisted wrapper");
+        test_clock::now = 10100;
+        produce(&t.incoming, unlisted);
+        const auto a = t.row(t.first);
+        auto b = t.row(t.second);
+        check(a.outcome == Outcome::expired && a.produced == Epoch{} && !a.force_attempted && !a.torque_attempted,
+            "a call on an unlisted wrapper did not expire the first command at its deadline");
+        check(b.outcome == Outcome::queued && s.mailbox.pending && !s.mailbox.next_pending && s.mailbox.command.epoch == t.next_sample.epoch &&
+            s.mailbox.deadline == 10150 && !s.mailbox.failed && s.active && !s.quarantined && reuse_native.calls.empty(),
+            "the first command's deadline did not leave the second pending on its own deadline");
+        test_clock::now = 10110;
+        t.f.step();
+        t.call();
+        b = t.row(t.second);
+        check_calls({"force 3", "torque 3"}, "the second command was not applied in its own step after the first expired");
+        check(b.outcome == Outcome::applied && b.produced.serial == t.next_sample.epoch.serial + 1 && t.force() == V4{0, 20, 0, 0} &&
+            s.active && !s.quarantined, "the second command's own result was not recorded after the first expired");
+    }
+    {
+        // No call came while the clock read N+1. The first listed call reads N+2 after the first
+        // command's deadline: it expires the first and applies the second, in that one call.
+        TwoPending t(10050);
+        auto& s = t.f.slot();
+        test_clock::now = 10100;
+        t.f.step();
+        t.call();
+        const auto a = t.row(t.first), b = t.row(t.second);
+        check_calls({"force 3", "torque 3"}, "the call that expired the first command did not apply the second in its own step");
+        check(a.outcome == Outcome::expired && a.produced == Epoch{} && b.outcome == Outcome::applied &&
+            b.produced.serial == t.next_sample.epoch.serial + 1 && b.force_attempted && b.torque_attempted &&
+            t.force() == V4{0, 20, 0, 0} && t.torque() == V4{2, 0, 0, 0} && !s.mailbox.pending && !s.mailbox.failed && s.active && !s.quarantined,
+            "the first command's expiry and the second's result were not each recorded");
+    }
+    {
+        // Both deadlines pass with no physics step for 250 ms, so the clock is too old to command
+        // by. Both commands expire; the call does not go on to the clock check, whose failure
+        // rejects what is pending and quarantines the body.
+        TwoPending t(10050);
+        auto& s = t.f.slot();
+        test_clock::now = 10300;
+        Epoch stale;
+        check(!command_clock(s, stale), "this case needs a clock too old to command by");
+        t.call();
+        const auto a = t.row(t.first), b = t.row(t.second);
+        check(a.outcome == Outcome::expired && b.outcome == Outcome::expired && b.produced == Epoch{} && reuse_native.calls.empty(),
+            "two commands past their deadlines did not both expire without a setter");
+        check(!s.mailbox.pending && !s.mailbox.next_pending && !s.mailbox.failed && s.active && !s.quarantined && !s.reuse_barred,
+            "two expired commands cost the body its inbox or quarantined it");
+        // The ride goes on when the clock and the client tick move again.
+        t.f.step();
+        tick(t.f.base, t.f.client, true);
+        check(s.active && !s.retained && s.handle == t.f.handle, "the tick after the stall retired the body");
+        Sample after;
+        Command command;
+        std::uint64_t third{};
+        check(read(owner, t.f.handle, after).empty() && acknowledge(owner, t.f.handle, t.first).empty() &&
+            acknowledge(owner, t.f.handle, t.second).empty(), "two expired commands could not be acknowledged after the clock moved");
+        command.epoch = after.epoch;
+        check(submit(owner, t.f.handle, command, third).empty() && third == t.second + 1, "the ride could not go on after two expired commands");
+    }
+}
 
 template<class F> void run(const char* name, F function, unsigned expected_links = 0) {
     function();
@@ -969,11 +1305,28 @@ int main() {
         run("service_forwards_query_preset_without_relaxing_refusals", service_forwards_query_preset_without_relaxing_refusals);
         run("service_shape_categories_opt_in_shape_bound_and_fenced", service_shape_categories_are_opt_in_shape_bound_and_fenced);
         run("service_named_actor_categories_reasons_and_hit_owners", service_named_actor_categories_reasons_and_hit_owners);
+        run("submit_refusal_codes_preserve_command_state", submit_refusal_codes_preserve_command_state);
+        run("the_next_steps_command_queues_behind_a_pending_one_in_the_service", the_next_steps_command_queues_behind_a_pending_one_in_the_service);
         run("deferred_producer_initialization_without_allocation", deferred_initialization_stays_outside_create_and_service_lock, 1);
         run("prepare_cold_queues_only_deferred_setup", prepare_cold_queues_only_deferred_setup);
         run("prepare_deferred_failure_is_terminal_without_retry", prepare_deferred_failure_is_terminal_without_retry, 1);
         run("prepare_warm_readiness_needs_fresh_capture_and_clock", prepare_warm_readiness_needs_fresh_capture_and_clock);
         run("prepare_does_not_reconcile_world_or_touch_existing_slots", prepare_does_not_reconcile_world_or_touch_existing_slots);
+        run("reuse_reactivates_with_park_and_arm_writes_only", reuse_reactivates_with_park_and_arm_writes_only);
+        run("reuse_never_crosses_owners_and_keeps_the_eight_slot_cap", reuse_never_crosses_owners_and_keeps_the_eight_slot_cap);
+        run("reuse_disqualifiers_write_nothing_and_name_the_miss", reuse_disqualifiers_write_nothing_and_name_the_miss);
+        run("plain_create_never_reuses", plain_create_never_reuses);
+        run("witness_failures_bar_the_body_and_allocate", witness_failures_bar_the_body_and_allocate);
+        run("failed_reactivation_quarantines_and_prohibits_allocation", failed_reactivation_quarantines_and_prohibits_allocation);
+        run("reactivated_body_parks_and_returns_again", reactivated_body_parks_and_returns_again);
+        run("an_allocated_body_parks_and_comes_back", an_allocated_body_parks_and_comes_back);
+        run("a_world_generation_change_prevents_reuse", a_world_generation_change_prevents_reuse);
+        run("a_failed_setter_bars_reuse_after_a_clean_park", a_failed_setter_bars_reuse_after_a_clean_park);
+        run("a_body_parked_too_recently_is_pending_not_allocated", a_body_parked_too_recently_is_pending_not_allocated);
+        run("reactivation_writes_hold_the_service_lock", reactivation_writes_hold_the_service_lock);
+        run("the_producer_applies_two_pending_commands_each_in_its_own_step", the_producer_applies_two_pending_commands_each_in_its_own_step);
+        run("a_faulting_setter_on_the_first_pending_command_rejects_the_second", a_faulting_setter_on_the_first_pending_command_rejects_the_second);
+        run("the_producer_expires_each_pending_command_by_its_own_deadline", the_producer_expires_each_pending_command_by_its_own_deadline);
         std::cout << cases << " actual-Service cases, " << checks << " checks passed; native mutations "
                   << test_facts::mutations.load() << '\n';
         return 0;

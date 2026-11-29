@@ -5,6 +5,7 @@
 #include "lua.h"
 #include "luacode.h"
 #include "lualib.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <format>
@@ -32,6 +33,32 @@ int traceback(lua_State* L) {
     lua_pushlstring(L, text.data(), text.size());
     return 1;
 }
+// " (at <file>:<line> <function> < <its caller> ...)": up to three of the script's own frames of a
+// Luau traceback (lua_debugtrace's lines), or nothing. The interrupt looks at the clock at a safe
+// point, so a slow API call shows as the script just past it, in the function that made it.
+std::string where_in(std::string_view trace) {
+    std::string frames;
+    int count = 0;
+    std::size_t at = 0;
+    while (at != std::string_view::npos && at < trace.size() && count < 3) {
+        const auto end = trace.find('\n', at);
+        auto line = trace.substr(at, end == std::string_view::npos ? std::string_view::npos : end - at);
+        at = end == std::string_view::npos ? end : end + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.remove_suffix(1);
+        if (line.empty() || line.starts_with("[C]")) continue;
+        if (const auto f = line.find(" function "); f != std::string_view::npos)
+            frames += std::string(frames.empty() ? "" : " < ") + std::string(line.substr(0, f)) + " " + std::string(line.substr(f + 10));
+        else
+            frames += std::string(frames.empty() ? "" : " < ") + std::string(line);
+        ++count;
+    }
+    return frames.empty() ? std::string{} : " (at " + frames + ")";
+}
+// Where the script was when its time ran out: the traceback after the interrupt's error's own line.
+std::string stopped_at(std::string_view message) {
+    const auto at = message.find('\n');
+    return at == std::string_view::npos ? std::string{} : where_in(message.substr(at + 1));
+}
 }
 
 std::string read_package_file(const std::filesystem::path& file, std::size_t most, std::string& error) {
@@ -53,6 +80,35 @@ Plugin::Plugin(std::string id, std::filesystem::path directory, Manifest manifes
       services_(services), limits_(limits) {
     const auto entry = std::filesystem::path(manifest_.entry);
     code_root_ = entry.has_parent_path() ? entry.parent_path().generic_string() : std::string{};
+    if (!manifest_.fonts.empty()) {
+        std::vector<std::string> files;
+        for (const auto& font : manifest_.fonts) {
+            const auto utf8 = (directory_ / std::filesystem::path(font)).u8string();
+            files.emplace_back(utf8.begin(), utf8.end());
+        }
+        fonts_.resize(files.size());
+        font_files_ = std::make_shared<const std::vector<std::string>>(std::move(files));
+    }
+}
+
+int Plugin::font_number(std::string_view path) const noexcept {
+    const auto found = std::find(manifest_.fonts.begin(), manifest_.fonts.end(), path);
+    return found == manifest_.fonts.end() ? 0 : plugin_ui::own_fonts + static_cast<int>(found - manifest_.fonts.begin());
+}
+
+const plugin_ui::detail::FontMetrics* Plugin::font_metrics(int number) {
+    const auto index = static_cast<std::size_t>(number - plugin_ui::own_fonts);
+    if (number < plugin_ui::own_fonts || index >= fonts_.size()) return nullptr;
+    auto& font = fonts_[index];
+    if (!font.asked) {
+        font.asked = true;
+        const Untimed untimed{*this}; // reading the font is ReSkate's work, not the plugin's time
+        const auto& path = manifest_.fonts[index];
+        font.metrics = services_.game().plugin_font_metrics(id_, path, directory_ / std::filesystem::path(path));
+        if (font.metrics && !(font.metrics->size > 0)) font.metrics.reset();
+        if (!font.metrics) log(LogLevel::warn, "the font " + path + " cannot be read: text in it is drawn in \"body\"");
+    }
+    return font.metrics.get();
 }
 
 Plugin::~Plugin() { close(); }
@@ -76,13 +132,21 @@ void* Plugin::allocate(void* ud, void* ptr, std::size_t old_size, std::size_t ne
 }
 
 // Called at Luau's safe points: loop back edges, calls and returns. Once a plugin is over a limit
-// every safe point raises again, so a pcall in the script cannot catch it and carry on.
+// every safe point raises again, so a pcall in the script cannot catch it and carry on. Past the
+// call's slow mark it only notes where the script is, for Plugin::call to say.
 void Plugin::interrupt(lua_State* L, int gc) {
     if (gc >= 0) return; // inside the collector, where raising is not allowed
     auto& self = *static_cast<Plugin*>(lua_callbacks(L)->userdata);
     if (self.halt_ == Halt::none) {
         if (self.memory_exceeded_) self.halt_ = Halt::memory;
-        else if (self.timed_ && (++self.interrupts_ & 63) == 0 && Clock::now() > self.deadline_) self.halt_ = Halt::time;
+        else if (self.timed_ && (++self.interrupts_ & 63) == 0) {
+            const auto now = Clock::now();
+            if (now > self.deadline_) self.halt_ = Halt::time;
+            else if (now > self.slow_after_ && !self.slow_at_) {
+                const char* trace = lua_debugtrace(L);
+                self.slow_at_ = trace ? where_in(trace) : std::string{};
+            }
+        }
     }
     if (self.halt_ != Halt::none) luaL_error(L, "the plugin was stopped");
 }
@@ -123,6 +187,13 @@ bool Plugin::load(std::string entry) {
         stop("its VM could not be created");
         return false;
     }
+    // Luau starts a collection when the heap is twice what was held after the last one, and works through it
+    // at twice the rate the script allocates: a plugin holding 450 MB had up to 2.5 times that allocated before
+    // its garbage was freed, and was stopped for 1024 MB it did not hold (Animator Studio with two packs
+    // loaded, 2026-11-17). A collection starts at 1.3 times what is held and runs at four times the rate: about
+    // 1.55 times at most. A plugin holding little pays nothing it can measure.
+    lua_gc(L_, LUA_GCSETGOAL, 130);
+    lua_gc(L_, LUA_GCSETSTEPMUL, 400);
     auto* callbacks = lua_callbacks(L_);
     callbacks->userdata = this;
     callbacks->interrupt = &Plugin::interrupt;
@@ -160,7 +231,17 @@ bool Plugin::load(std::string entry) {
     return true;
 }
 
+void Plugin::untime(Clock::duration took) {
+    if (!timed_) return; // the entry's own compile, before its call starts
+    const auto allowance = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(limits_.io_ms));
+    const auto moved = std::clamp(took, Clock::duration::zero(), std::max(Clock::duration::zero(), allowance - untimed_));
+    untimed_ += moved;
+    deadline_ += moved;
+    slow_after_ += moved;
+}
+
 bool Plugin::load_chunk(lua_State* L, const std::string& relative, const std::filesystem::path& file) {
+    const Untimed untimed{*this}; // a module's compile is ReSkate's work, as the entry's is
     std::string error;
     std::string source;
     if (sources_) {
@@ -194,7 +275,7 @@ bool Plugin::load_chunk(lua_State* L, const std::string& relative, const std::fi
     return status == 0;
 }
 
-bool Plugin::call(int count, std::string_view what, double limit_ms, int results) {
+bool Plugin::call(int count, std::string_view what, double limit_ms, int results, bool strict) {
     const int function = lua_gettop(L_) - count;
     if (state_ != State::running) {
         lua_settop(L_, function - 1);
@@ -203,14 +284,28 @@ bool Plugin::call(int count, std::string_view what, double limit_ms, int results
     lua_pushcfunction(L_, traceback, "traceback");
     lua_insert(L_, function);
     const auto start = Clock::now();
-    deadline_ = start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(limit_ms));
+    const auto ms = [](double v) { return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(v)); };
+    // One slow call (a hard disk, Windows holding the game's thread a moment) is said, not stopped:
+    // only a call that goes on past hang_ms is taken for a script stuck in a loop.
+    const double stop_ms = strict ? limit_ms : std::max(limit_ms, limits_.hang_ms);
+    slow_after_ = start + ms(limit_ms);
+    deadline_ = start + ms(stop_ms);
+    slow_at_.reset();
     timed_ = true;
+    untimed_ = {};
     interrupts_ = 0;
     ++calls_;
     const int status = lua_pcall(L_, count, results, function);
     --calls_;
     timed_ = calls_ > 0; // a call this one was made from goes on, timed
-    spent_ms_ += elapsed_ms(start);
+    const double took = elapsed_ms(start);
+    spent_ms_ += took;
+    const double own = took - std::chrono::duration<double, std::milli>(untimed_).count();
+    if (halt_ == Halt::none && own > limit_ms && services_.now_ms() - slow_told_ >= 10'000) {
+        slow_told_ = services_.now_ms();
+        log(LogLevel::warn, std::format("{} took {:.0f} ms, over its {:g} ms{}; ReSkate stops a plugin past {:g} ms", what, own, limit_ms,
+                                        slow_at_ ? *slow_at_ : std::string{}, stop_ms));
+    }
     // Caught in the script or not, going over its memory stops it.
     if (memory_exceeded_ && halt_ == Halt::none) halt_ = Halt::memory;
     if (status == LUA_OK && halt_ == Halt::none) {
@@ -219,10 +314,9 @@ bool Plugin::call(int count, std::string_view what, double limit_ms, int results
         return true;
     }
     if (halt_ == Halt::none && (memory_exceeded_ || status == LUA_ERRMEM)) halt_ = Halt::memory;
-    std::string message;
-    if (halt_ == Halt::none) message = lua_isstring(L_, -1) ? lua_tostring(L_, -1) : "an error that is not a string";
+    const std::string message = lua_isstring(L_, -1) ? lua_tostring(L_, -1) : "an error that is not a string";
     lua_settop(L_, function - 1);
-    if (halt_ == Halt::time) stop(std::format("{} ran longer than {:g} ms", what, limit_ms));
+    if (halt_ == Halt::time) stop(std::format("{} ran longer than {:g} ms{}", what, stop_ms, stopped_at(message)));
     else if (halt_ == Halt::memory) stop(std::format("it used more than {} MB of memory", limits_.memory >> 20));
     else if (halt_ == Halt::none) report(what, message);
     return false;
@@ -271,6 +365,7 @@ void Plugin::close_if_stopped() {
 }
 
 void Plugin::close() {
+    services_.game().vehicle_release_all(instance_);
     services_.game().body_release_all(instance_);
     save_storage();
     shapes_.clear();
@@ -283,6 +378,11 @@ void Plugin::close() {
     exposed_.clear();
     listeners_.clear();
     http_pending_.clear();
+    preloads_.clear(); // (a read still going hands its result to nobody)
+    pictures_.clear(); // (and a picture still being drawn is written all the same)
+    // (A zip still being unpacked is told to stop: it removes what it wrote, and calls nobody.)
+    for (const auto& going : unzips_) going.job->abandoned.store(true, std::memory_order_relaxed);
+    unzips_.clear();
     screens_.clear();
     open_screen_.clear();
     binds_.clear();
@@ -307,7 +407,7 @@ void Plugin::unload() {
             const double left = limits_.unload_ms - elapsed_ms(start);
             if (left <= 0 || state_ != State::running) break;
             lua_getref(L_, handler);
-            call(0, "the unload handler", left);
+            call(0, "the unload handler", left, 0, true);
         }
         if (state_ == State::running) {
             state_ = State::stopped;
@@ -395,14 +495,30 @@ void Plugin::prune_effects() {
     });
 }
 
+// Between a plugin's calls: past three quarters of its memory, its garbage is collected whole, so that it is
+// stopped for what it holds and not for what it has let go of and Luau has not got round to freeing. (Luau
+// cannot collect inside an allocation, which is where the limit is met.) Not again until it has grown by an
+// eighth of its memory over what it still held after the last time: a plugin that does hold that much is not
+// collected whole every tick.
+void Plugin::collect_when_nearly_full() {
+    if (!L_ || calls_ > 0 || memory_ < limits_.memory / 4 * 3 || memory_ < collected_floor_ + limits_.memory / 8) return;
+    lua_gc(L_, LUA_GCCOLLECT, 0);
+    collected_floor_ = memory_;
+}
+
 void Plugin::tick(double dt_ms) {
     if (state_ != State::running) return;
+    collect_when_nearly_full();
     ++tick_number_;
     raycasts_ = 0;
     native_casts_ = {};
     body_prepares_ = 0;
+    body_reuses_ = 0;
     effect_calls_ = 0;
     prune_effects();
+    deliver_preloads(*this);
+    deliver_pictures(*this);
+    deliver_unzips(*this);
     const double now = services_.now_ms();
     std::vector<int> due;
     for (const auto& [id, timer] : timers_)
@@ -465,9 +581,30 @@ void Plugin::run_command(const std::string& name, const std::vector<std::string>
     call(1, "the command " + name, limits_.call_ms);
 }
 
+void Plugin::run_chat_command(const std::string& name, const std::string& arguments) {
+    if (state_ != State::running) return;
+    const auto found = chat_commands_.find(name);
+    if (found == chat_commands_.end()) return;
+    lua_getref(L_, found->second.function);
+    lua_pushlstring(L_, arguments.data(), arguments.size());
+    lua_newtable(L_);
+    int count = 0;
+    for (std::size_t at = 0; at < arguments.size();) {
+        const auto start = arguments.find_first_not_of(' ', at);
+        if (start == std::string::npos) break;
+        const auto end = std::min(arguments.find(' ', start), arguments.size());
+        lua_pushlstring(L_, arguments.data() + start, end - start);
+        lua_rawseti(L_, -2, ++count);
+        at = end;
+    }
+    call(2, "the chat command /" + name, limits_.call_ms);
+}
+
 void Plugin::draw() {
     shapes_.clear();
     shape_text_ = 0;
+    marks_ = 0;
+    mesh_corners_ = 0;
     if (state_ != State::running || !has("overlay") || !handlers_.contains("draw")) return;
     drawing_ = true;
     fire_with("draw", [&](lua_State* L) {
@@ -594,7 +731,13 @@ void Plugin::http_done(const HttpResponse& response) {
     lua_pushlstring(L_, response.body.data(), response.body.size());
     if (response.error.empty()) lua_pushnil(L_);
     else lua_pushlstring(L_, response.error.data(), response.error.size());
-    call(3, "its web request's callback", limits_.call_ms);
+    // The answer's headers by their names in lower case (the last of a name that came twice).
+    lua_createtable(L_, 0, static_cast<int>(response.headers.size()));
+    for (const auto& [name, value] : response.headers) {
+        lua_pushlstring(L_, value.data(), value.size());
+        lua_setfield(L_, -2, name.c_str());
+    }
+    call(4, "its web request's callback", limits_.call_ms);
 }
 
 void Plugin::skater_changed(const char* state, const char* previous) {
@@ -602,6 +745,15 @@ void Plugin::skater_changed(const char* state, const char* previous) {
     fire_with("skater_state", [&](lua_State* L) {
         lua_pushstring(L, state);
         lua_pushstring(L, previous);
+        return 2;
+    });
+}
+
+void Plugin::menu_changed(const Game::MenuState& state, const Game::MenuState& previous) {
+    if (state_ != State::running || !has("menu")) return;
+    fire_with("menu_changed", [&](lua_State* L) {
+        push_menu_state(L, state);
+        push_menu_state(L, previous);
         return 2;
     });
 }
@@ -767,6 +919,11 @@ void Plugin::action(const std::string& name) {
     fire({"action"}, {name});
 }
 
+void Plugin::favorites_changed() {
+    if (state_ != State::running || !has("menu")) return;
+    fire("favorites_changed", {});
+}
+
 std::optional<plugin_ui::Panel> Plugin::build_screen(const std::vector<plugin_ui::Action>& actions) {
     if (state_ != State::running || !has("ui.screen") || open_screen_.empty()) return std::nullopt;
     const auto found = std::find_if(screens_.begin(), screens_.end(), [&](const auto& e) { return e.title == open_screen_; });
@@ -803,6 +960,12 @@ std::vector<CommandInfo> Plugin::commands() const {
         result.push_back({name, {}, command.help});
         for (const auto& sub : command.subcommands) result.push_back({name + " " + sub.name, sub.args, sub.help});
     }
+    return result;
+}
+
+std::vector<ChatCommandInfo> Plugin::chat_commands() const {
+    std::vector<ChatCommandInfo> result;
+    for (const auto& [name, command] : chat_commands_) result.push_back({id_, name, command.args, command.help});
     return result;
 }
 
