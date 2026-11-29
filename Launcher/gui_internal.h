@@ -972,7 +972,6 @@ void sign_in_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, Ui& ui)
 void get_game_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, Ui& ui, const State& state, HWND window);
 void prompt_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, const update::Prompt& prompt, Ui& ui);
 void qr_window(Launcher& launcher, const Fonts& fonts, ImVec2 size, const std::vector<std::string>& rows);
-void steam_offline_window(const Fonts& fonts, ImVec2 size, Ui& ui);
 // Every frame: fetches the releases' notes when they are not here yet (or the pre-release setting
 // changed), and takes them in when they arrive.
 void pump_changelog(Changelog& log);

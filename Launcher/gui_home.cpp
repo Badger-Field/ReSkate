@@ -666,7 +666,7 @@ void frame(Launcher& launcher, const Fonts& fonts, HWND window, Ui& ui, ModsPane
         ui.steam_checked = time;
     }
     const bool modal = ui.settings || ui.changelog || ui.news || ui.legal.open >= 0 || ui.legal.agreement || ui.mods || ui.sign_in || ui.get_game ||
-        qr_open || state.prompt.has_value() || ui.steam_offline || state.phase == Phase::mods_broken || ui.mods_update_prompt;
+        qr_open || state.prompt.has_value() || state.phase == Phase::mods_broken || ui.mods_update_prompt;
 
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(size);
